@@ -1,12 +1,17 @@
 """Matrix video-link inline plugin.
 
-When a message in a watched room contains a link to a video on a known
-video service (YouTube, Vimeo, Facebook, Instagram, TikTok, Twitch, ...),
-the plugin resolves an embeddable source for that link and sends a new
-message into the same room. The new message uses the "org.matrix.custom.html"
-format (the same convention as the existing events you showed) and contains
-an <iframe> so clients that render custom HTML display the video inline,
-instead of the message just being a link.
+Watches joined rooms for messages containing links to videos on known video
+services (YouTube, Vimeo, Facebook, Instagram, TikTok, Twitch, ...). For each
+video link (or already-attached Matrix video) it posts an entry into a private
+"Video embeds" room that only the operator's account is a member of.
+
+- If the original event already carries a Matrix video (`msgtype: m.video`
+  with an `mxc://` URL, e.g. from a bridge), the same `m.video` event content
+  is copied into the private room — no download or re-upload needed.
+- Otherwise the video URL is added as an `org.matrix.custom.html` message
+  containing a link and an `<iframe>` (no video download/storage). Note that
+  many Matrix clients strip `<iframe>` from custom HTML and will show only the
+  link.
 """
 
 import argparse
@@ -18,9 +23,21 @@ import time
 
 from embed_resolver import iframe_html_from_src, resolve_embed
 from link_utils import extract_urls, is_video_link
-from matrix_client import MatrixClient
+from matrix_client import MatrixClient, resolve_homeserver
 
 DEFAULT_HOMESERVER = "https://continuwuity.org"
+DEFAULT_EMBED_ROOM_NAME = "Video embeds"
+DEFAULT_EMBED_ROOM_TOPIC = (
+    "Private feed of video embeds posted by matrix-video-embed"
+)
+ACCOUNT_DATA_TYPE = "org.matrix.video_embed"
+DEFAULT_POLL_INTERVAL = 5.0
+PLACEHOLDER_TOKEN = "YOUR_ACCESS_TOKEN"
+MAX_PROCESSED = 10000
+
+# Only ask /sync for the room timeline (up to 100 events per room per sync) and
+# skip presence/account data where possible. Kept minimal for compatibility.
+SYNC_FILTER = {"room": {"timeline": {"limit": 100}}}
 
 SKIP_MSGTYPES = {
     "m.fully_read",
@@ -28,6 +45,8 @@ SKIP_MSGTYPES = {
     "m.redacted",
     "m.redaction",
     "m.message_reference",
+    "m.audio",
+    "m.file",
 }
 
 
@@ -37,28 +56,21 @@ def load_config(path):
 
 
 def build_content(url, embed):
-    """Build the content of the outgoing m.room.message event."""
+    """Build the content of the outgoing link message."""
     safe_url = html.escape(url, quote=True)
-    lines = ['<p><a href="%s">%s</a></p>' % (safe_url, html.escape(url))]
+    parts = ['<p><a href="%s">%s</a></p>' % (safe_url, html.escape(url))]
     if embed:
         if "src" in embed:
-            lines.append(iframe_html_from_src(embed["src"]))
+            safe_src = html.escape(embed["src"], quote=True)
+            parts.append(iframe_html_from_src(safe_src))
         elif "html" in embed:
-            # oEmbed html is an <iframe> snippet; use it as-is.
-            lines.append(embed["html"])
-    formatted_body = "".join(lines)
-
-    # Match the style of the existing events: a markdown-style link as the
-    # plain body, HTML as formatted_body.
-    body = "[%s](%s)" % (url, url)
+            # oEmbed HTML comes from the provider; keep as-is.
+            parts.append(embed["html"])
     return {
-        # m.ephemeral: the embed message is only visible to the sender,
-        # i.e. to the operator's account (the one whose token is used).
-        "msgtype": "m.ephemeral",
-        "body": body,
+        "msgtype": "m.text",
+        "body": url,
         "format": "org.matrix.custom.html",
-        "formatted_body": formatted_body,
-        "info": {},
+        "formatted_body": "".join(parts),
     }
 
 
@@ -76,12 +88,98 @@ def collect_video_urls(event):
     return [url for url in urls if is_video_link(url)]
 
 
+def attached_video_content(event):
+    """If the event already carries an m.video with an mxc URL, return a copy."""
+    content = event.get("content", {})
+    if content.get("msgtype") != "m.video":
+        return None
+    url = content.get("url")
+    if not (isinstance(url, str) and url.startswith("mxc://")):
+        url = None
+    file_obj = content.get("file")
+    has_file = isinstance(file_obj, dict) and str(file_obj.get("url", "")).startswith(
+        "mxc://"
+    )
+    if url is None and not has_file:
+        return None
+    forwarded = {
+        "msgtype": "m.video",
+        "body": content.get("body") or content.get("filename") or "video",
+    }
+    if url is not None:
+        forwarded["url"] = url
+    if has_file:
+        forwarded["file"] = file_obj
+    for key in ("filename", "info"):
+        if key in content:
+            forwarded[key] = content[key]
+    return forwarded
+
+
 class VideoInlinePlugin:
-    def __init__(self, client, user_id=None, rooms=None):
+    def __init__(self, client, user_id=None, rooms=None, embed_room=None,
+                 embed_room_name=DEFAULT_EMBED_ROOM_NAME,
+                 embed_room_topic=DEFAULT_EMBED_ROOM_TOPIC):
         self.client = client
         self.user_id = user_id
         self.rooms = rooms  # None means all joined rooms
-        self.processed = set()  # (event_id, url) pairs already handled
+        self.embed_room = embed_room
+        self.embed_room_name = embed_room_name
+        self.embed_room_topic = embed_room_topic
+        self.since = None
+        self._whoami_checked = False
+        self.processed = set()  # (event_id, key) pairs already handled
+
+    # -- private embed room ------------------------------------------------
+
+    def _resolve_user_id(self):
+        """Determine the authenticated user id (authoritative via whoami)."""
+        if self.user_id and self._whoami_checked:
+            return self.user_id
+        self._whoami_checked = True
+        try:
+            who = self.client.whoami()
+        except Exception as exc:
+            print("whoami failed: %s" % exc, file=sys.stderr)
+            return self.user_id
+        uid = who.get("user_id") if isinstance(who, dict) else None
+        if uid:
+            self.user_id = uid
+        return self.user_id
+
+    def ensure_embed_room(self):
+        """Find or create the private room that holds the embeds."""
+        if self.embed_room:
+            return self.embed_room
+        if not self._resolve_user_id():
+            print("could not determine user id for embed room", file=sys.stderr)
+            return None
+        try:
+            data = self.client.get_account_data(self.user_id, ACCOUNT_DATA_TYPE)
+        except Exception:
+            data = None
+        room_id = data.get("room_id") if isinstance(data, dict) else None
+        if room_id:
+            self.embed_room = room_id
+            return room_id
+        try:
+            room_id = self.client.create_room(
+                self.embed_room_name, topic=self.embed_room_topic
+            )
+        except Exception as exc:
+            print("failed to create embed room: %s" % exc, file=sys.stderr)
+            return None
+        if not room_id:
+            print("failed to create embed room: no room_id returned", file=sys.stderr)
+            return None
+        self.embed_room = room_id
+        try:
+            self.client.set_account_data(
+                self.user_id, ACCOUNT_DATA_TYPE, {"room_id": room_id}
+            )
+        except Exception as exc:
+            print("warning: could not save embed room id: %s" % exc, file=sys.stderr)
+        return room_id
 
     # -- event handling ----------------------------------------------------
 
@@ -89,59 +187,110 @@ class VideoInlinePlugin:
         """Decide whether an event should be inspected for video links."""
         if event.get("type") != "m.room.message":
             return False
-        sender = event.get("sender", "")
-        if self.user_id and sender == self.user_id:
-            return False  # ignore our own messages (echo suppression)
+        if self.embed_room and event.get("room_id") == self.embed_room:
+            return False  # never re-process our own embed room
         content = event.get("content", {})
-        msgtype = content.get("msgtype", "m.message")
+        msgtype = content.get("msgtype", "m.text")
         if msgtype in SKIP_MSGTYPES:
             return False
-        # If the original message already carries media, don't double-post.
-        if msgtype in ("m.video", "m.audio", "m.file"):
-            return False
         return True
+
+    def _remember(self, key):
+        self.processed.add(key)
+        if len(self.processed) > MAX_PROCESSED:
+            self.processed.clear()
+            self.processed.add(key)
+
+    def _send(self, content):
+        room_id = self.embed_room
+        if not room_id:
+            return
+        try:
+            self.client.send_message(room_id, content)
+        except Exception as exc:
+            print("failed to send embed message: %s" % exc, file=sys.stderr)
 
     def handle_event(self, event):
         if not self.should_handle(event):
             return
         event_id = event.get("event_id", "")
-        for url in collect_video_urls(event):
+        if not event_id and event.get("type") == "m.room.message":
+            # still allow events without an id, just dedupe by content
+            event_id = "%s:%s" % (
+                event.get("sender", ""),
+                event.get("origin_server_ts", ""),
+            )
+
+        video = attached_video_content(event)
+        urls = [] if video is not None else collect_video_urls(event)
+        if video is None and not urls:
+            return
+        if not self.ensure_embed_room():
+            return
+
+        if video is not None:
+            key = (event_id, "m.video")
+            if key in self.processed:
+                return
+            self._remember(key)
+            self._send(video)
+            return
+
+        for url in urls:
             key = (event_id, url)
             if key in self.processed:
                 continue
-            self.processed.add(key)
+            self._remember(key)
             embed = resolve_embed(url)
-            content = build_content(url, embed)
-            room_id = event.get("room_id")
-            if not room_id:
-                continue
-            try:
-                self.client.send_message(room_id, content)
-            except Exception as exc:  # pragma: no cover
-                print("failed to send embed message: %s" % exc, file=sys.stderr)
+            self._send(build_content(url, embed))
 
     # -- main loop ---------------------------------------------------------
 
-    def run_once(self):
-        rooms = self.rooms
-        if rooms is None:
-            try:
-                rooms = self.client.joined_rooms()
-            except Exception as exc:
-                print("failed to list rooms: %s" % exc, file=sys.stderr)
-                return
-        for room_id in rooms:
-            try:
-                events, _ = self.client.sync_room(room_id)
-            except Exception as exc:
-                print("sync failed for %s: %s" % (room_id, exc), file=sys.stderr)
-                continue
-            for event in events:
-                self.handle_event(event)
+    def run_once(self, process_initial=True):
+        """Perform one /sync pass and return the number of timeline events seen.
 
-    def run(self, poll_interval=5):
+        When ``process_initial`` is false and no ``since`` token exists yet, the
+        first sync only establishes a baseline token (existing history is not
+        replayed into the embed room).
+        """
+        if self.embed_room is None:
+            self.ensure_embed_room()
+        first_sync = self.since is None
+        resp = self.client.sync(since=self.since, filter_dict=SYNC_FILTER)
+        if not isinstance(resp, dict):
+            return 0
+        next_batch = resp.get("next_batch")
+        if next_batch:
+            self.since = next_batch
+        if first_sync and not process_initial:
+            return 0
+
+        handled = 0
+        join = (resp.get("rooms") or {}).get("join") or {}
+        for room_id, room in join.items():
+            if self.embed_room and room_id == self.embed_room:
+                continue  # don't scan the embed room for links
+            if self.rooms is not None and room_id not in self.rooms:
+                continue
+            timeline = (room or {}).get("timeline") or {}
+            for event in timeline.get("events") or []:
+                if not isinstance(event, dict):
+                    continue
+                event = dict(event)
+                event.setdefault("room_id", room_id)
+                try:
+                    self.handle_event(event)
+                except Exception as exc:
+                    print("failed to handle event: %s" % exc, file=sys.stderr)
+                handled += 1
+        return handled
+
+    def run(self, poll_interval=DEFAULT_POLL_INTERVAL):
         while True:
-            self.run_once()
+            try:
+                self.run_once(process_initial=False)
+            except Exception as exc:
+                print("sync failed: %s" % exc, file=sys.stderr)
             time.sleep(poll_interval)
 
 
@@ -150,7 +299,8 @@ def main(argv=None):
     parser.add_argument("--config", default=None, help="path to JSON config")
     parser.add_argument("--room", action="append", help="room to watch (repeatable)")
     parser.add_argument("--once", action="store_true", help="run a single sync pass")
-    parser.add_argument("--poll-interval", type=float, default=5.0)
+    parser.add_argument("--poll-interval", type=float, default=None)
+    parser.add_argument("--embed-room", default=None, help="private room for embeds")
     args = parser.parse_args(argv)
 
     config = {}
@@ -158,28 +308,73 @@ def main(argv=None):
         args.config = "config.json"
     if args.config:
         config = load_config(args.config)
-    homeserver = config.get("homeserver") or os.environ.get("MATRIX_HOMESERVER") or DEFAULT_HOMESERVER
-    access_token = config.get("access_token") or os.environ.get("MATRIX_ACCESS_TOKEN")
-    if not access_token:
-        print("access_token is required in the config or MATRIX_ACCESS_TOKEN", file=sys.stderr)
+
+    # Environment variables take precedence over the config file.
+    homeserver = (
+        os.environ.get("MATRIX_HOMESERVER")
+        or config.get("homeserver")
+        or DEFAULT_HOMESERVER
+    )
+    access_token = os.environ.get("MATRIX_ACCESS_TOKEN") or config.get("access_token")
+    if not access_token or access_token == PLACEHOLDER_TOKEN:
+        print(
+            "access_token is required in the config or MATRIX_ACCESS_TOKEN",
+            file=sys.stderr,
+        )
         return 1
-    user_id = config.get("user_id") or os.environ.get("MATRIX_USER_ID")
-    rooms = args.room or config.get("rooms")
+    user_id = os.environ.get("MATRIX_USER_ID") or config.get("user_id") or None
+    if user_id in ("", "@bot:example.org", "@you:continuwuity.org"):
+        user_id = None
+
+    rooms = args.room or None
     if not rooms and os.environ.get("MATRIX_ROOMS"):
         rooms = [r.strip() for r in os.environ["MATRIX_ROOMS"].split(",") if r.strip()]
+    if not rooms:
+        rooms = config.get("rooms") or None
 
-    client = MatrixClient(homeserver, access_token, user_id)
-    plugin = VideoInlinePlugin(client, user_id=user_id, rooms=rooms)
+    embed_room = (
+        args.embed_room
+        or os.environ.get("MATRIX_EMBED_ROOM")
+        or config.get("embed_room")
+        or None
+    )
+    embed_room_name = (
+        os.environ.get("MATRIX_EMBED_ROOM_NAME")
+        or config.get("embed_room_name")
+        or DEFAULT_EMBED_ROOM_NAME
+    )
+
     poll_interval = args.poll_interval
-    if not args.once:
-        env_interval = os.environ.get("MATRIX_POLL_INTERVAL")
-        if env_interval:
-            try:
-                poll_interval = float(env_interval)
-            except ValueError:
-                pass
+    if poll_interval is None:
+        raw_interval = os.environ.get("MATRIX_POLL_INTERVAL")
+        if raw_interval is None:
+            raw_interval = config.get("poll_interval")
+        try:
+            poll_interval = (
+                float(raw_interval)
+                if raw_interval is not None
+                else DEFAULT_POLL_INTERVAL
+            )
+        except (TypeError, ValueError):
+            poll_interval = DEFAULT_POLL_INTERVAL
+    if poll_interval <= 0:
+        poll_interval = DEFAULT_POLL_INTERVAL
+
+    resolved = resolve_homeserver(homeserver)
+    client = MatrixClient(resolved, access_token, user_id)
+    plugin = VideoInlinePlugin(
+        client,
+        user_id=user_id,
+        rooms=rooms,
+        embed_room=embed_room,
+        embed_room_name=embed_room_name,
+    )
     if args.once:
-        plugin.run_once()
+        try:
+            plugin.run_once(process_initial=True)
+        except Exception as exc:
+            print("sync failed: %s" % exc, file=sys.stderr)
+            return 1
     else:
         plugin.run(poll_interval)
     return 0

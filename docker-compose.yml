@@ -7,8 +7,13 @@ services:
     environment:
       MATRIX_HOMESERVER: ${MATRIX_HOMESERVER:-https://continuwuity.org}
       # Required: an access token for the operator's account.
+      # Embeds are posted to a private room that only this account is in.
       MATRIX_ACCESS_TOKEN: ${MATRIX_ACCESS_TOKEN:?set MATRIX_ACCESS_TOKEN}
-      # Optional: restrict to specific rooms (comma-separated).
+      # Optional: restrict watched rooms (comma-separated).
       # MATRIX_ROOMS: "!room1:example.org,!room2:example.org"
+      # Optional: existing private room for embeds (default: auto-created "Video embeds").
+      # MATRIX_EMBED_ROOM: "!embedroom:continuwuity.org"
+      # Optional: name for the auto-created embed room.
+      # MATRIX_EMBED_ROOM_NAME: "Video embeds"
       # Optional: poll interval in seconds (default 5).
       # MATRIX_POLL_INTERVAL: 5

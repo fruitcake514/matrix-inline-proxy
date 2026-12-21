@@ -1,15 +1,51 @@
-"""Minimal Matrix client-server API client (stdlib only)."""
+"""Minimal Matrix client-server API client (stdlib only).
+
+Uses the stable ``/_matrix/client/v3/`` API. A homeserver URL can be given as
+either the Matrix API base itself (e.g. ``https://matrix.example.org``) or a
+server name whose ``/.well-known/matrix/client`` document points at the API
+base (e.g. ``https://example.org``); see :func:`resolve_homeserver`.
+"""
 
 import json
+import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
 
-API_PREFIX = "/_matrix/client/r0/"
+API_PREFIX = "/_matrix/client/v3/"
+USER_AGENT = "matrix-video-embed/1.0"
+DEFAULT_TIMEOUT = 30
 
 
 class MatrixClientError(Exception):
-    pass
+    """Raised when a Matrix API request fails."""
+
+
+def _get_json(url, timeout):
+    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def resolve_homeserver(base_url, timeout=10):
+    """Resolve a server URL via ``/.well-known/matrix/client`` if present.
+
+    Falls back to the given URL unchanged when there is no well-known document
+    or it cannot be fetched/parsed.
+    """
+    base = (base_url or "").rstrip("/")
+    if not base:
+        return base
+    url = base + "/.well-known/matrix/client"
+    try:
+        data = _get_json(url, timeout)
+    except Exception:
+        return base
+    hs = data.get("m.homeserver") if isinstance(data, dict) else None
+    nested = hs.get("base_url") if isinstance(hs, dict) else None
+    if isinstance(nested, str) and nested.strip():
+        return nested.strip().rstrip("/")
+    return base
 
 
 class MatrixClient:
@@ -22,62 +58,104 @@ class MatrixClient:
 
     # -- low level ---------------------------------------------------------
 
-    def _request(self, method, path, token=None, body=None):
+    def _request(self, method, path, body=None, timeout=DEFAULT_TIMEOUT):
         url = self.homeserver + path
         data = None
-        headers = {}
-        if token is not None:
-            headers["Authorization"] = "Bearer " + token
+        headers = {
+            "Authorization": "Bearer " + self.access_token,
+            "Accept": "application/json",
+            "User-Agent": USER_AGENT,
+        }
         if body is not None:
             data = json.dumps(body).encode("utf-8")
             headers["Content-Type"] = "application/json"
         req = urllib.request.Request(url, data=data, headers=headers, method=method)
-        with urllib.request.urlopen(req, timeout=30) as resp:
-            raw = resp.read().decode("utf-8")
-            if not raw:
-                return {}
-            try:
-                return json.loads(raw)
-            except ValueError:
-                return {}
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                raw = resp.read().decode("utf-8")
+        except urllib.error.HTTPError as exc:
+            detail = exc.read().decode("utf-8", "replace")
+            raise MatrixClientError(
+                "%s %s -> HTTP %s: %s" % (method, path, exc.code, detail)
+            ) from exc
+        except Exception as exc:
+            raise MatrixClientError("%s %s failed: %s" % (method, path, exc)) from exc
+        if not raw:
+            return {}
+        try:
+            return json.loads(raw)
+        except ValueError:
+            return {}
 
     # -- API ---------------------------------------------------------------
 
     def whoami(self):
-        return self._request("GET", API_PREFIX + "whoami")
+        return self._request("GET", API_PREFIX + "account/whoami")
 
     def joined_rooms(self):
-        resp = self._request("GET", API_PREFIX + "join")
-        rooms = resp.get("join", {})
-        return sorted(rooms.keys())
+        resp = self._request("GET", API_PREFIX + "joined_rooms")
+        return sorted(resp.get("joined_rooms", []))
 
-    def sync_room(self, room_id, since=None):
-        """Sync one joined room, returning (events, next_batch)."""
+    def create_room(self, name, topic=None):
+        """Create a private room containing only the authenticated user."""
+        body = {
+            "name": name,
+            "preset": "trusted_private_chat",
+            "visibility": "private",
+            "invite": [],
+        }
+        if topic:
+            body["topic"] = topic
+        resp = self._request(
+            "POST", API_PREFIX + "createRoom", body=body
+        )
+        return resp.get("room_id")
+
+    def _account_data_path(self, user_id, data_type):
+        return (
+            API_PREFIX
+            + "user/"
+            + urllib.parse.quote(user_id, safe="")
+            + "/account_data/"
+            + urllib.parse.quote(data_type, safe="")
+        )
+
+    def get_account_data(self, user_id, data_type):
+        return self._request(
+            "GET", self._account_data_path(user_id, data_type)
+        )
+
+    def set_account_data(self, user_id, data_type, content):
+        return self._request(
+            "PUT", self._account_data_path(user_id, data_type), body=content
+        )
+
+    def sync(self, since=None, timeout_ms=0, filter_dict=None):
+        """Call ``/sync`` and return the raw sync response."""
         params = {}
         if since:
             params["since"] = since
-        query = urllib.parse.urlencode(params)
-        path = API_PREFIX + "join/" + urllib.parse.quote(room_id, safe="") + "/sync"
-        if query:
-            path += "?" + query
-        resp = self._request("GET", path)
-        rooms = resp.get("rooms", {}).get("join", {})
-        if room_id not in rooms:
-            return [], None
-        room_data = rooms[room_id]
-        events = []
-        for event in room_data.get("events", []):
-            events.append(event)
-        return events, resp.get("next_batch")
+        if timeout_ms:
+            params["timeout"] = str(int(timeout_ms))
+        if filter_dict is not None:
+            params["filter"] = json.dumps(filter_dict, separators=(",", ":"))
+        path = API_PREFIX + "sync"
+        if params:
+            path += "?" + urllib.parse.urlencode(params)
+        http_timeout = DEFAULT_TIMEOUT + max(0, timeout_ms) / 1000.0
+        return self._request("GET", path, timeout=http_timeout)
 
-    def send_message(self, room_id, content, msgtype="m.room.message"):
-        """Send an m.room.message event. Returns the event_id."""
-        txn = "$$%s" % uuid.uuid4().hex
-        body = {"msgtype": msgtype, "content": content}
-        resp = self._request(
-            "POST",
-            API_PREFIX + "rooms/" + urllib.parse.quote(room_id, safe="") + "/send/" + txn,
-            token=self.access_token,
-            body=body,
+    def send_message(self, room_id, content, event_type="m.room.message"):
+        """Send a room event via ``PUT /rooms/{roomId}/send/{eventType}/{txnId}``."""
+        txn = uuid.uuid4().hex
+        path = (
+            API_PREFIX
+            + "rooms/"
+            + urllib.parse.quote(room_id, safe="")
+            + "/send/"
+            + urllib.parse.quote(event_type, safe="")
+            + "/"
+            + txn
         )
+        resp = self._request("PUT", path, body=content)
         return resp.get("event_id")

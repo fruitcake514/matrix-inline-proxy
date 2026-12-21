@@ -7,17 +7,27 @@ from urllib.parse import urlparse
 VIDEO_HOSTS = {
     "youtube.com",
     "www.youtube.com",
+    "m.youtube.com",
+    "music.youtube.com",
     "youtu.be",
+    "www.youtu.be",
     "vimeo.com",
+    "www.vimeo.com",
     "player.vimeo.com",
     "facebook.com",
     "www.facebook.com",
+    "m.facebook.com",
     "fb.com",
+    "fb.watch",
     "instagram.com",
     "www.instagram.com",
     "tiktok.com",
     "www.tiktok.com",
     "vm.tiktok.com",
+    "vt.tiktok.com",
+    "twitch.tv",
+    "www.twitch.tv",
+    "clips.twitch.tv",
 }
 
 # Path fragments that indicate a video page rather than a generic profile.
@@ -28,6 +38,7 @@ VIDEO_PATH_FRAGMENTS = (
     "/embed/",
     "/videos",
     "/video/",
+    "/clip/",
 )
 
 URL_RE = re.compile(r"https?://[^\s<>\"'\)\]]+")

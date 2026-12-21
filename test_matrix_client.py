@@ -1,0 +1,137 @@
+"""Tests for the Matrix HTTP client and homeserver resolution."""
+
+import json
+import unittest
+from unittest import mock
+
+import matrix_client
+from matrix_client import MatrixClient, resolve_homeserver
+from embed_resolver import _vimeo_video_id, _youtube_video_id, resolve_embed
+
+
+class FakeResponse:
+    def __init__(self, payload):
+        self.data = json.dumps(payload).encode("utf-8") if payload is not None else b""
+
+    def read(self):
+        return self.data
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
+class TestResolveHomeserver(unittest.TestCase):
+    def test_uses_well_known_base_url(self):
+        payload = {"m.homeserver": {"base_url": "https://matrix.example.org"}}
+        with mock.patch.object(
+            matrix_client.urllib.request, "urlopen", return_value=FakeResponse(payload)
+        ) as urlopen:
+            self.assertEqual(
+                resolve_homeserver("https://example.org"),
+                "https://matrix.example.org",
+            )
+        requested = urlopen.call_args[0][0].full_url
+        self.assertEqual(requested, "https://example.org/.well-known/matrix/client")
+
+    def test_falls_back_to_given_url(self):
+        with mock.patch.object(
+            matrix_client.urllib.request, "urlopen", side_effect=OSError("nope")
+        ):
+            self.assertEqual(
+                resolve_homeserver("https://matrix.example.org/"),
+                "https://matrix.example.org",
+            )
+
+
+class TestMatrixClientRequests(unittest.TestCase):
+    def test_joined_rooms(self):
+        client = MatrixClient("https://matrix.example.org", "TOKEN")
+        payload = {"joined_rooms": ["!b:example.org", "!a:example.org"]}
+        with mock.patch.object(
+            matrix_client.urllib.request, "urlopen", return_value=FakeResponse(payload)
+        ) as urlopen:
+            self.assertEqual(
+                client.joined_rooms(), ["!a:example.org", "!b:example.org"]
+            )
+        req = urlopen.call_args[0][0]
+        self.assertEqual(
+            req.full_url,
+            "https://matrix.example.org/_matrix/client/v3/joined_rooms",
+        )
+        self.assertEqual(req.get_header("Authorization"), "Bearer TOKEN")
+
+    def test_send_message_uses_put_send_endpoint(self):
+        client = MatrixClient("https://matrix.example.org", "TOKEN")
+        content = {"msgtype": "m.text", "body": "hi"}
+        with mock.patch.object(
+            matrix_client.urllib.request,
+            "urlopen",
+            return_value=FakeResponse({"event_id": "$evt"}),
+        ) as urlopen:
+            event_id = client.send_message("!room:example.org", content)
+        self.assertEqual(event_id, "$evt")
+        req = urlopen.call_args[0][0]
+        self.assertEqual(req.get_method(), "PUT")
+        self.assertTrue(
+            req.full_url.startswith(
+                "https://matrix.example.org/_matrix/client/v3/rooms/"
+            )
+        )
+        self.assertIn("/send/m.room.message/", req.full_url)
+        self.assertEqual(json.loads(req.data.decode("utf-8")), content)
+
+    def test_sync_passes_since_and_filter(self):
+        client = MatrixClient("https://matrix.example.org", "TOKEN")
+        with mock.patch.object(
+            matrix_client.urllib.request,
+            "urlopen",
+            return_value=FakeResponse({"next_batch": "b2"}),
+        ) as urlopen:
+            resp = client.sync(
+                since="b1",
+                filter_dict={"room": {"timeline": {"limit": 100}}},
+            )
+        self.assertEqual(resp["next_batch"], "b2")
+        url = urlopen.call_args[0][0].full_url
+        self.assertIn("/_matrix/client/v3/sync?", url)
+        self.assertIn("since=b1", url)
+        self.assertIn("filter=", url)
+
+
+class TestEmbedResolverIds(unittest.TestCase):
+    def test_youtube_ids(self):
+        self.assertEqual(
+            _youtube_video_id("https://www.youtube.com/watch?v=abc123&t=5"),
+            "abc123",
+        )
+        self.assertEqual(_youtube_video_id("https://youtu.be/xyz"), "xyz")
+        self.assertEqual(
+            _youtube_video_id("https://www.youtube.com/shorts/sh1"), "sh1"
+        )
+
+    def test_direct_embeds(self):
+        self.assertEqual(
+            resolve_embed("https://youtu.be/abc"),
+            {"src": "https://www.youtube.com/embed/abc"},
+        )
+        self.assertEqual(
+            resolve_embed("https://vimeo.com/12345"),
+            {"src": "https://player.vimeo.com/video/12345"},
+        )
+        self.assertEqual(
+            resolve_embed("https://player.vimeo.com/video/12345"),
+            {"src": "https://player.vimeo.com/video/12345"},
+        )
+
+    def test_vimeo_id(self):
+        self.assertEqual(_vimeo_video_id("https://vimeo.com/12345"), "12345")
+        self.assertEqual(
+            _vimeo_video_id("https://player.vimeo.com/video/12345"), "12345"
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -5,29 +5,26 @@ import re
 import urllib.parse
 import urllib.request
 
-# oEmbed endpoints that return an HTML snippet containing an <iframe>.
-OEMBED_TEMPLATES = [
-    "https://www.youtube.com/oembed?url={url}",
-    "https://vimeo.com/api/oembed?url={url}",
-]
+USER_AGENT = "matrix-video-embed/1.0"
+_TIMEOUT = 4
 
-# Any host may expose a simple /oembed endpoint; try those too.
-_GENERIC_OEMBED_HOSTS = [
-    "www.youtube.com",
-    "youtube.com",
-    "youtu.be",
-    "vimeo.com",
-    "player.vimeo.com",
-    "www.facebook.com",
-    "www.instagram.com",
-    "www.tiktok.com",
-]
-
-_TIMEOUT = 5
+# Provider oEmbed endpoints that return JSON with an HTML snippet. Only the
+# endpoints matching the URL's own host are tried, so an unresolvable link
+# never triggers a long chain of network requests.
+def _oembed_endpoint(host, url):
+    quoted = urllib.parse.quote(url, safe="")
+    if host in ("youtube.com", "www.youtube.com", "m.youtube.com", "youtu.be"):
+        return "https://www.youtube.com/oembed?format=json&url=" + quoted
+    if host in ("vimeo.com", "www.vimeo.com", "player.vimeo.com"):
+        return "https://vimeo.com/api/oembed.json?url=" + quoted
+    if host in ("tiktok.com", "www.tiktok.com", "vm.tiktok.com", "vt.tiktok.com"):
+        return "https://www.tiktok.com/oembed?url=" + quoted
+    # Generic oEmbed convention for other hosts.
+    return "https://%s/oembed?url=%s" % (host, quoted)
 
 
 def _fetch(url):
-    req = urllib.request.Request(url, headers={"User-Agent": "matrix-video-embed/1.0"})
+    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
     with urllib.request.urlopen(req, timeout=_TIMEOUT) as resp:
         return resp.read().decode("utf-8", "replace")
 
@@ -35,12 +32,13 @@ def _fetch(url):
 def _youtube_video_id(url):
     """Extract the YouTube video id from a watch/youtu.be/shorts/live URL."""
     parsed = urllib.parse.urlparse(url)
-    if parsed.hostname in ("youtu.be", "www.youtu.be"):
+    host = (parsed.hostname or "").lower()
+    if host in ("youtu.be", "www.youtu.be"):
         path = parsed.path.strip("/")
         if not path:
             return None
         return path.split("/")[0]
-    if parsed.hostname in ("youtube.com", "www.youtube.com"):
+    if host in ("youtube.com", "www.youtube.com", "m.youtube.com", "music.youtube.com"):
         query = urllib.parse.parse_qs(parsed.query)
         if "v" in query and query["v"]:
             return query["v"][0]
@@ -51,9 +49,9 @@ def _youtube_video_id(url):
 
 
 def _vimeo_video_id(url):
-    """Extract the numeric Vimeo video id from a vimeo.com/ID URL."""
+    """Extract the numeric Vimeo video id from a vimeo.com URL."""
     parsed = urllib.parse.urlparse(url)
-    match = re.match(r"/(\d+)(?:[/?#]|$)", parsed.path)
+    match = re.search(r"/(\d+)(?:$|[/?#])", parsed.path)
     return match.group(1) if match else None
 
 
@@ -68,38 +66,29 @@ def resolve_embed(url):
     parsed = urllib.parse.urlparse(url)
     host = (parsed.hostname or "").lower()
 
-    if host in ("youtube.com", "www.youtube.com", "youtu.be"):
+    if host in ("youtube.com", "www.youtube.com", "m.youtube.com",
+                "music.youtube.com", "youtu.be"):
         video_id = _youtube_video_id(url)
         if video_id:
             return {"src": "https://www.youtube.com/embed/%s" % video_id}
-    elif host in ("vimeo.com", "player.vimeo.com"):
+        return None
+    if host in ("vimeo.com", "www.vimeo.com", "player.vimeo.com"):
         video_id = _vimeo_video_id(url)
         if video_id:
             return {"src": "https://player.vimeo.com/video/%s" % video_id}
+        return None
 
     # Fall back to the provider's oEmbed endpoint.
-    for template in OEMBED_TEMPLATES:
-        try:
-            data = _fetch(template.format(url=url))
-            payload = json.loads(data)
-        except Exception:
-            continue
-        html = payload.get("html")
-        if html and "<iframe" in html:
-            return {"html": html}
-
-    # Generic /oembed on any known video host.
-    for host in _GENERIC_OEMBED_HOSTS:
-        endpoint = "https://%s/oembed?url=%s" % (host, urllib.parse.quote(url))
-        try:
-            data = _fetch(endpoint)
-            payload = json.loads(data)
-        except Exception:
-            continue
-        html = payload.get("html")
-        if html and "<iframe" in html:
-            return {"html": html}
-
+    endpoint = _oembed_endpoint(host, url)
+    if not endpoint:
+        return None
+    try:
+        payload = json.loads(_fetch(endpoint))
+    except Exception:
+        return None
+    html = payload.get("html") if isinstance(payload, dict) else None
+    if html and "<iframe" in html:
+        return {"html": html}
     return None
 
 
