@@ -9,14 +9,27 @@ services:
     restart: unless-stopped
     environment:
       MATRIX_HOMESERVER: ${MATRIX_HOMESERVER:-https://continuwuity.org}
-      # Required: an access token for the operator's account.
-      # Embeds are posted to a private room that only this account is in.
-      MATRIX_ACCESS_TOKEN: ${MATRIX_ACCESS_TOKEN:?set MATRIX_ACCESS_TOKEN}
+      # Required: access token for a dedicated plugin device of your account.
+      # Create one with `docker compose run --rm matrix-video-embed python3 main.py --login --user @you:continuwuity.org`
+      # (reusing an Element session's token/device id conflicts with Element's
+      # E2EE keys).
+      MATRIX_ACCESS_TOKEN: ${MATRIX_ACCESS_TOKEN:-}
       # Optional: restrict watched rooms (comma-separated).
       # MATRIX_ROOMS: "!room1:example.org,!room2:example.org"
       # Optional: existing private room for embeds (default: auto-created "Video embeds").
+      # May be encrypted; the plugin has E2EE support.
       # MATRIX_EMBED_ROOM: "!embedroom:continuwuity.org"
       # Optional: name for the auto-created embed room.
       # MATRIX_EMBED_ROOM_NAME: "Video embeds"
       # Optional: poll interval in seconds (default 5).
       # MATRIX_POLL_INTERVAL: 5
+      # E2EE crypto store. Must be on persistent storage or the plugin loses
+      # its device keys on restart.
+      MATRIX_STORE_PATH: /app/store
+      # Optional: passphrase encrypting the crypto store at rest. Keep it stable.
+      # MATRIX_CRYPTO_KEY: "change-me"
+    volumes:
+      - matrix-video-embed-store:/app/store
+
+volumes:
+  matrix-video-embed-store:

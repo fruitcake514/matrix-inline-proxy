@@ -15,6 +15,7 @@ video link (or already-attached Matrix video) it posts an entry into a private
 """
 
 import argparse
+import getpass
 import html
 import json
 import os
@@ -24,7 +25,7 @@ import urllib.parse
 
 from embed_resolver import iframe_html_from_src, resolve_embed
 from link_utils import extract_urls, is_video_link
-from matrix_client import MatrixClient, resolve_homeserver
+from matrix_client import MatrixClientError, resolve_homeserver
 
 DEFAULT_HOMESERVER = "https://continuwuity.org"
 DEFAULT_EMBED_ROOM_NAME = "Video embeds"
@@ -181,9 +182,12 @@ class VideoInlinePlugin:
         return self.user_id
 
     def _embed_room_allowed(self, room_id):
-        """Refuse to use an encrypted embed room (we cannot send E2EE events)."""
+        """Refuse encrypted embed rooms unless E2EE support is available."""
         if room_id in self._embed_room_allowed_cache:
             return self._embed_room_allowed_cache[room_id]
+        if getattr(self.client, "supports_e2ee", False):
+            self._embed_room_allowed_cache[room_id] = True
+            return True
         try:
             encrypted = self.client.is_room_encrypted(room_id)
         except Exception as exc:
@@ -195,7 +199,7 @@ class VideoInlinePlugin:
             return True
         if encrypted:
             print(
-                "embed room %s is encrypted; this plugin cannot post E2EE "
+                "embed room %s is encrypted; this client cannot post E2EE "
                 "messages. Create an unencrypted private room and set "
                 "MATRIX_EMBED_ROOM to its full room ID." % room_id,
                 file=sys.stderr,
@@ -368,6 +372,17 @@ def main(argv=None):
     parser.add_argument("--once", action="store_true", help="run a single sync pass")
     parser.add_argument("--poll-interval", type=float, default=None)
     parser.add_argument("--embed-room", default=None, help="private room for embeds")
+    parser.add_argument(
+        "--login",
+        action="store_true",
+        help="log in a new dedicated device and print its access token",
+    )
+    parser.add_argument("--user", default=None, help="user id for --login")
+    parser.add_argument(
+        "--device-name",
+        default="matrix-video-embed",
+        help="device display name for --login",
+    )
     args = parser.parse_args(argv)
 
     config = {}
@@ -382,6 +397,11 @@ def main(argv=None):
         or config.get("homeserver")
         or DEFAULT_HOMESERVER
     )
+    resolved = resolve_homeserver(homeserver)
+
+    if args.login:
+        return run_login(args, config, resolved)
+
     access_token = os.environ.get("MATRIX_ACCESS_TOKEN") or config.get("access_token")
     if not access_token or access_token == PLACEHOLDER_TOKEN:
         print(
@@ -427,23 +447,99 @@ def main(argv=None):
     if poll_interval <= 0:
         poll_interval = DEFAULT_POLL_INTERVAL
 
-    resolved = resolve_homeserver(homeserver)
-    client = MatrixClient(resolved, access_token, user_id)
+    store_path = (
+        os.environ.get("MATRIX_STORE_PATH")
+        or config.get("store_path")
+        or "./matrix-store"
+    )
+    crypto_key = (
+        os.environ.get("MATRIX_CRYPTO_KEY")
+        or config.get("crypto_key")
+        or "matrix-video-embed"
+    )
+
+    try:
+        from nio_client import NioMatrixClient
+    except Exception as exc:
+        print(
+            "matrix-nio with E2EE support is required (pip install -r "
+            "requirements.txt): %s" % exc,
+            file=sys.stderr,
+        )
+        return 1
+    try:
+        client = NioMatrixClient(
+            resolved,
+            access_token,
+            user_id=user_id,
+            store_path=store_path,
+            pickle_key=crypto_key,
+        )
+    except MatrixClientError as exc:
+        print("matrix client setup failed: %s" % exc, file=sys.stderr)
+        return 1
+
     plugin = VideoInlinePlugin(
         client,
-        user_id=user_id,
+        user_id=client.user_id,
         rooms=rooms,
         embed_room=embed_room,
         embed_room_name=embed_room_name,
     )
-    if args.once:
-        try:
-            plugin.run_once(process_initial=True)
-        except Exception as exc:
-            print("sync failed: %s" % exc, file=sys.stderr)
-            return 1
-    else:
-        plugin.run(poll_interval)
+    try:
+        if args.once:
+            try:
+                plugin.run_once(process_initial=True)
+            except Exception as exc:
+                print("sync failed: %s" % exc, file=sys.stderr)
+                return 1
+        else:
+            plugin.run(poll_interval)
+    except KeyboardInterrupt:
+        return 0
+    finally:
+        close = getattr(client, "close", None)
+        if callable(close):
+            close()
+    return 0
+
+
+def run_login(args, config, resolved_homeserver):
+    """Log in a fresh device and print credentials for compose/env usage."""
+    user_id = (
+        args.user
+        or os.environ.get("MATRIX_LOGIN_USER")
+        or os.environ.get("MATRIX_USER_ID")
+        or config.get("user_id")
+    )
+    if not user_id or user_id in ("@you:continuwuity.org", "@bot:example.org"):
+        print("user id is required (--user @you:server)", file=sys.stderr)
+        return 1
+    password = os.environ.get("MATRIX_PASSWORD")
+    if not password:
+        password = getpass.getpass("Matrix password for %s: " % user_id)
+    try:
+        from nio_client import login_with_password
+    except Exception as exc:
+        print(
+            "matrix-nio with E2EE support is required (pip install -r "
+            "requirements.txt): %s" % exc,
+            file=sys.stderr,
+        )
+        return 1
+    try:
+        result = login_with_password(
+            resolved_homeserver, user_id, password, args.device_name
+        )
+    except MatrixClientError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+    print("Login successful (device %s, name %r)." % (
+        result["device_id"], args.device_name
+    ))
+    print("Set these environment variables for the plugin:")
+    print("MATRIX_USER_ID=%s" % result["user_id"])
+    print("MATRIX_ACCESS_TOKEN=%s" % result["access_token"])
     return 0
 
 

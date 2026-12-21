@@ -151,6 +151,11 @@ class MatrixClient:
             raise
         return True
 
+    def device_keys(self, user_id, device_ids=None):
+        """Query the homeserver for E2EE device keys of a user."""
+        body = {"device_keys": {user_id: list(device_ids) if device_ids else []}}
+        return self._request("POST", API_PREFIX + "keys/query", body=body)
+
     def sync(self, since=None, timeout_ms=0, filter_dict=None):
         """Call ``/sync`` and return the raw sync response."""
         params = {}

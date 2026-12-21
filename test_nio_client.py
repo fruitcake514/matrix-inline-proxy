@@ -1,0 +1,358 @@
+"""Tests for the matrix-nio backed client (conversion, E2EE store, sync)."""
+
+import asyncio
+import os
+import tempfile
+import unittest
+from types import SimpleNamespace
+from unittest import mock
+
+try:
+    import nio
+    from nio_client import NioMatrixClient
+except ImportError:  # pragma: no cover - depends on optional install
+    nio = None
+    NioMatrixClient = None
+
+import matrix_client
+from matrix_client import MatrixClientError
+
+
+def make_http_client():
+    client = object.__new__(NioMatrixClient)
+    client.homeserver = "https://matrix.example.org"
+    client.access_token = "TOKEN"
+    client.user_id = "@me:example.org"
+    client.device_id = "PLUGINDEV"
+    client.store_path = "/tmp/unused"
+    client.pickle_key = "test-key"
+    client._http = matrix_client.MatrixClient(
+        "https://matrix.example.org", "TOKEN", "@me:example.org"
+    )
+    client._client = None
+    client._pending_encrypted = []
+    client._warned_encrypted = set()
+    client._loop = asyncio.new_event_loop()
+    return client
+
+
+@unittest.skipIf(NioMatrixClient is None, "matrix-nio is not installed")
+class TestNioMatrixClient(unittest.TestCase):
+    def tearDown(self):
+        for client in getattr(self, "_clients", []):
+            try:
+                if not client._loop.is_closed():
+                    client._loop.close()
+            except Exception:
+                pass
+
+    def track(self, client):
+        self._clients = getattr(self, "_clients", [])
+        self._clients.append(client)
+        return client
+
+    def test_event_to_raw_plain_and_decrypted(self):
+        plain_dict = {
+            "type": "m.room.message",
+            "event_id": "$e1",
+            "sender": "@alice:example.org",
+            "origin_server_ts": 123,
+            "content": {
+                "msgtype": "m.text",
+                "body": "watch https://youtu.be/abc",
+            },
+        }
+        event = nio.RoomMessageText.from_dict(plain_dict)
+        raw = NioMatrixClient._event_to_raw(event, "!room:example.org")
+        self.assertEqual(raw["type"], "m.room.message")
+        self.assertEqual(raw["event_id"], "$e1")
+        self.assertEqual(raw["sender"], "@alice:example.org")
+        self.assertEqual(raw["origin_server_ts"], 123)
+        self.assertEqual(raw["content"]["body"], "watch https://youtu.be/abc")
+        self.assertEqual(raw["room_id"], "!room:example.org")
+
+        # Decrypted nio events have the plaintext event as their source and
+        # event_id/sender/timestamp patched onto it.
+        decrypted_dict = {
+            "type": "m.room.message",
+            "event_id": "$e2",
+            "sender": "@bob:example.org",
+            "origin_server_ts": 456,
+            "content": {"msgtype": "m.text", "body": "https://vimeo.com/42"},
+        }
+        decrypted = nio.RoomMessageText.from_dict(decrypted_dict)
+        decrypted.decrypted = True
+        raw2 = NioMatrixClient._event_to_raw(decrypted, "!enc:example.org")
+        self.assertEqual(raw2["content"]["body"], "https://vimeo.com/42")
+        self.assertEqual(raw2["room_id"], "!enc:example.org")
+
+    def test_sync_converts_response_and_passes_since_filter(self):
+        client = self.track(make_http_client())
+        event = nio.RoomMessageText.from_dict(
+            {
+                "type": "m.room.message",
+                "event_id": "$e1",
+                "sender": "@alice:example.org",
+                "origin_server_ts": 1,
+                "content": {"msgtype": "m.text", "body": "https://youtu.be/abc"},
+            }
+        )
+        response = SimpleNamespace(
+            next_batch="batch2",
+            rooms=SimpleNamespace(
+                join={
+                    "!room:example.org": SimpleNamespace(
+                        timeline=SimpleNamespace(events=[event])
+                    )
+                }
+            ),
+        )
+        calls = {}
+
+        class FakeNio:
+            should_upload_keys = False
+            should_query_keys = False
+            should_claim_keys = False
+            outgoing_to_device_messages = []
+            olm = None
+
+            async def sync(self, timeout=0, sync_filter=None, since=None):
+                calls["sync"] = (timeout, sync_filter, since)
+                return response
+
+        client._client = FakeNio()
+        raw = client.sync(
+            since="batch1",
+            filter_dict={"room": {"timeline": {"limit": 100}}},
+        )
+        self.assertEqual(
+            calls["sync"],
+            (0, {"room": {"timeline": {"limit": 100}}}, "batch1"),
+        )
+        self.assertEqual(raw["next_batch"], "batch2")
+        events = raw["rooms"]["join"]["!room:example.org"]["timeline"]["events"]
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0]["event_id"], "$e1")
+        self.assertEqual(events[0]["type"], "m.room.message")
+
+    def test_sync_runs_key_maintenance(self):
+        client = self.track(make_http_client())
+        calls = []
+
+        class FakeNio:
+            should_upload_keys = True
+            should_query_keys = True
+            should_claim_keys = True
+            olm = None
+
+            @property
+            def outgoing_to_device_messages(self):
+                return ["queued"]
+
+            async def sync(self, timeout=0, sync_filter=None, since=None):
+                return SimpleNamespace(
+                    next_batch="b2",
+                    rooms=SimpleNamespace(join={}),
+                )
+
+            async def keys_upload(self):
+                calls.append("upload")
+                return SimpleNamespace()
+
+            async def keys_query(self):
+                calls.append("query")
+                return SimpleNamespace()
+
+            def get_users_for_key_claiming(self):
+                return {"@alice:example.org": ["DEV"]}
+
+            async def keys_claim(self, users):
+                calls.append(("claim", users))
+                return SimpleNamespace()
+
+            async def send_to_device_messages(self):
+                calls.append("to_device")
+                return []
+
+        client._client = FakeNio()
+        raw = client.sync()
+        self.assertEqual(raw["next_batch"], "b2")
+        self.assertEqual(
+            calls,
+            [
+                "upload",
+                "query",
+                ("claim", {"@alice:example.org": ["DEV"]}),
+                "to_device",
+            ],
+        )
+
+    def test_undecrypted_events_are_cached_and_retried(self):
+        client = self.track(make_http_client())
+        encrypted_dict = {
+            "type": "m.room.encrypted",
+            "event_id": "$enc1",
+            "sender": "@alice:example.org",
+            "origin_server_ts": 10,
+            "room_id": "!enc:example.org",
+            "content": {
+                "algorithm": "m.megolm.v1.aes-sha2",
+                "sender_key": "senderkey",
+                "ciphertext": "cipher",
+                "session_id": "session",
+                "device_id": "ALICEDEV",
+            },
+        }
+        megolm = nio.MegolmEvent.from_dict(encrypted_dict)
+        decrypted = nio.RoomMessageText.from_dict(
+            {
+                "type": "m.room.message",
+                "event_id": "$enc1",
+                "sender": "@alice:example.org",
+                "origin_server_ts": 10,
+                "content": {
+                    "msgtype": "m.text",
+                    "body": "https://youtu.be/secret",
+                },
+            }
+        )
+
+        class FakeOlm:
+            def decrypt_megolm_event(self, event, room_id):
+                return decrypted
+
+        response = SimpleNamespace(
+            next_batch="b2",
+            rooms=SimpleNamespace(
+                join={
+                    "!enc:example.org": SimpleNamespace(
+                        timeline=SimpleNamespace(events=[megolm])
+                    )
+                }
+            ),
+        )
+
+        class FakeNio:
+            should_upload_keys = False
+            should_query_keys = False
+            should_claim_keys = False
+            outgoing_to_device_messages = []
+            olm = FakeOlm()
+
+            async def sync(self, timeout=0, sync_filter=None, since=None):
+                return response
+
+        client._client = FakeNio()
+        raw = client.sync(since="b1")
+        events = raw["rooms"]["join"]["!enc:example.org"]["timeline"]["events"]
+        # The original encrypted placeholder is still present, plus the
+        # decrypted event recovered once the key became available.
+        self.assertEqual(len(events), 2)
+        bodies = [
+            ev.get("content", {}).get("body")
+            for ev in events
+            if ev.get("type") == "m.room.message"
+        ]
+        self.assertIn("https://youtu.be/secret", bodies)
+        self.assertEqual(client._pending_encrypted, [])
+
+    def test_e2ee_store_is_created_and_reused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = SimpleNamespace(user_id="@me:example.org", device_id="PLUGINDEV")
+            with mock.patch.object(
+                matrix_client.MatrixClient, "whoami", return_value=vars(ws)
+            ), mock.patch.object(
+                matrix_client.MatrixClient,
+                "device_keys",
+                return_value={"device_keys": {"@me:example.org": {}}},
+            ):
+                first = NioMatrixClient(
+                    "https://matrix.example.org",
+                    "TOKEN",
+                    store_path=tmp,
+                    pickle_key="secret-key",
+                )
+                try:
+                    self.assertEqual(first.user_id, "@me:example.org")
+                    self.assertEqual(first.device_id, "PLUGINDEV")
+                    self.assertTrue(first._client.olm is not None)
+                    self.assertTrue(first._client.store is not None)
+                    keys_first = dict(
+                        first._client.olm.account.identity_keys
+                    )
+                    self.assertEqual(
+                        first.whoami(),
+                        {
+                            "user_id": "@me:example.org",
+                            "device_id": "PLUGINDEV",
+                        },
+                    )
+                finally:
+                    first.close()
+                self.assertTrue(
+                    any(
+                        name.endswith(".db")
+                        for name in os.listdir(tmp)
+                    )
+                )
+                second = NioMatrixClient(
+                    "https://matrix.example.org",
+                    "TOKEN",
+                    store_path=tmp,
+                    pickle_key="secret-key",
+                )
+                try:
+                    keys_second = dict(
+                        second._client.olm.account.identity_keys
+                    )
+                finally:
+                    second.close()
+                self.assertEqual(keys_first, keys_second)
+
+    def test_existing_device_keys_are_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(
+                matrix_client.MatrixClient,
+                "whoami",
+                return_value={
+                    "user_id": "@me:example.org",
+                    "device_id": "ELEMENTDEV",
+                },
+            ), mock.patch.object(
+                matrix_client.MatrixClient,
+                "device_keys",
+                return_value={
+                    "device_keys": {
+                        "@me:example.org": {
+                            "ELEMENTDEV": {
+                                "user_id": "@me:example.org",
+                                "device_id": "ELEMENTDEV",
+                            }
+                        }
+                    }
+                },
+            ):
+                with self.assertRaises(MatrixClientError) as ctx:
+                    NioMatrixClient(
+                        "https://matrix.example.org",
+                        "TOKEN",
+                        store_path=tmp,
+                    )
+                self.assertIn("already has E2EE keys", str(ctx.exception))
+
+    def test_missing_device_id_is_an_error(self):
+        with mock.patch.object(
+            matrix_client.MatrixClient,
+            "whoami",
+            return_value={"user_id": "@me:example.org"},
+        ):
+            with self.assertRaises(MatrixClientError):
+                NioMatrixClient(
+                    "https://matrix.example.org",
+                    "TOKEN",
+                    store_path="/tmp/unused-store",
+                )
+
+
+if __name__ == "__main__":
+    unittest.main()

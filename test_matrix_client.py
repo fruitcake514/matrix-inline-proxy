@@ -101,6 +101,25 @@ class TestMatrixClientRequests(unittest.TestCase):
         self.assertIn("since=b1", url)
         self.assertIn("filter=", url)
 
+    def test_device_keys_query(self):
+        client = MatrixClient("https://matrix.example.org", "TOKEN")
+        payload = {"device_keys": {"@me:example.org": {}}}
+        with mock.patch.object(
+            matrix_client.urllib.request, "urlopen", return_value=FakeResponse(payload)
+        ) as urlopen:
+            self.assertEqual(
+                client.device_keys("@me:example.org", ["DEV1"]), payload
+            )
+        req = urlopen.call_args[0][0]
+        self.assertEqual(req.get_method(), "POST")
+        self.assertTrue(
+            req.full_url.endswith("/_matrix/client/v3/keys/query")
+        )
+        self.assertEqual(
+            json.loads(req.data.decode("utf-8")),
+            {"device_keys": {"@me:example.org": ["DEV1"]}},
+        )
+
     def test_is_room_encrypted(self):
         client = MatrixClient("https://matrix.example.org", "TOKEN")
         with mock.patch.object(

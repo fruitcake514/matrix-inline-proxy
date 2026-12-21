@@ -203,7 +203,7 @@ class TestPluginHandling(unittest.TestCase):
         plugin.run_once()
         self.assertEqual(client.sent[0][0], "!configured:example.org")
 
-    def test_encrypted_embed_room_is_refused(self):
+    def test_encrypted_embed_room_is_refused_without_e2ee(self):
         client = FakeClient(
             [{"!room:example.org": [message_event("https://youtu.be/abc")]}]
         )
@@ -212,6 +212,17 @@ class TestPluginHandling(unittest.TestCase):
         plugin.run_once()
         self.assertEqual(client.sent, [])
         self.assertEqual(client.created_rooms, [])
+
+    def test_encrypted_embed_room_allowed_with_e2ee(self):
+        client = FakeClient(
+            [{"!room:example.org": [message_event("https://youtu.be/abc")]}]
+        )
+        client.supports_e2ee = True
+        client.encrypted_rooms.add("!encrypted:example.org")
+        plugin = self.make_plugin(client, embed_room="!encrypted:example.org")
+        plugin.run_once()
+        self.assertEqual(len(client.sent), 1)
+        self.assertEqual(client.sent[0][0], "!encrypted:example.org")
 
     def test_embed_room_messages_are_not_scanned(self):
         client = FakeClient(

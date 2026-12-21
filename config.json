@@ -4,5 +4,7 @@
   "user_id": "@you:continuwuity.org",
   "rooms": [],
   "poll_interval": 5,
-  "embed_room_name": "Video embeds"
+  "embed_room_name": "Video embeds",
+  "store_path": "./matrix-store",
+  "crypto_key": "change-me"
 }
