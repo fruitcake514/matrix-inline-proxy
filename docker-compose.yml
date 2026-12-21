@@ -1,7 +1,10 @@
 services:
   matrix-video-embed:
     build:
-      context: https://github.com/fruitcake514/matrix-inline-proxy
+      # The .git suffix is required for Docker to treat this as a git
+      # repository (without it, Docker downloads the GitHub HTML page), and
+      # #main selects the branch (the legacy builder otherwise assumes master).
+      context: "https://github.com/fruitcake514/matrix-inline-proxy.git#main"
       dockerfile: Dockerfile
     restart: unless-stopped
     environment:

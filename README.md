@@ -152,7 +152,8 @@ docker run --restart unless-stopped \
 ```
 
 Or with docker compose (`docker-compose.yml` builds from
-`https://github.com/fruitcake514/matrix-inline-proxy` with `Dockerfile`):
+`https://github.com/fruitcake514/matrix-inline-proxy.git#main` with
+`Dockerfile`):
 
 ```sh
 MATRIX_ACCESS_TOKEN=... docker compose up -d --build
