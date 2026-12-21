@@ -248,12 +248,16 @@ class VideoInlinePlugin:
 
     def _configured_embed_room_error(self, room_id):
         user_id = self._resolve_user_id() or "unknown account"
-        print(
-            "embed room %s is not joined by %s; make sure MATRIX_EMBED_ROOM "
-            "matches a room that account is in, or unset it to auto-create "
-            "a private embed room" % (room_id, user_id),
-            file=sys.stderr,
-        )
+        msg = "embed room %s is not joined by %s; make sure MATRIX_EMBED_ROOM matches a room that account is in, or unset it to auto-create a private embed room" % (room_id, user_id)
+        joined_rooms = getattr(self.client, "joined_rooms", None)
+        if callable(joined_rooms):
+            try:
+                joined = joined_rooms()
+                if isinstance(joined, (list, tuple, set)) and joined:
+                    msg += " (joined rooms: %s)" % ", ".join(sorted(joined))
+            except Exception as exc:
+                msg += " (could not list joined rooms)"
+        print(msg, file=sys.stderr)
 
     def ensure_embed_room(self):
         """Find or create the private room that holds the embeds."""
@@ -536,6 +540,13 @@ def main(argv=None):
     except MatrixClientError as exc:
         print("matrix client setup failed: %s" % exc, file=sys.stderr)
         return 1
+
+    try:
+        who = client.whoami()
+        if isinstance(who, dict):
+            print("authenticated as %s" % who.get("user_id"), flush=True)
+    except Exception as exc:
+        print("warning: whoami failed: %s" % exc, file=sys.stderr)
 
     plugin = VideoInlinePlugin(
         client,
