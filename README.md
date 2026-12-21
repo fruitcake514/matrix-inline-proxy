@@ -190,6 +190,9 @@ room ID.
      `https://www.youtube.com/embed/<id>`
    - Vimeo (`vimeo.com/<id>`, `player.vimeo.com/video/<id>`) →
      `https://player.vimeo.com/video/<id>`
+   - Facebook video/reel/share links → canonical URL resolved (share links
+     follow redirects) and embedded via
+     `https://www.facebook.com/plugins/video.php?href=...`
    - Other hosts → that host's oEmbed endpoint (e.g. TikTok's public oEmbed),
      used only if the response contains an `<iframe>`.
 6. The message is sent to the private embed room, with a matrix.to permalink
@@ -318,10 +321,11 @@ docker run -v "$PWD/config.json:/app/config.json:ro" \
   source rooms" above.
 - Media copied into the embed room references the original `mxc://` URL; no
   media is downloaded or re-uploaded by the plugin.
-- Embed resolution is best-effort: YouTube and Vimeo are resolved directly,
-  other hosts only if their oEmbed endpoint returns iframe HTML. Some
-  providers (Facebook/Instagram) commonly require tokens and will fall back to
-  a plain link.
+- Embed resolution is best-effort: YouTube/Vimeo are resolved directly,
+  Facebook uses its video plugin iframe (share links are resolved to the
+  canonical reel/watch URL), and other hosts only if their oEmbed endpoint
+  returns iframe HTML. Some providers (e.g. Instagram) commonly require tokens
+  and will fall back to a plain link.
 - Matrix API calls use the stable `/_matrix/client/v3/` endpoints (matrix-nio
   for sync/send/keys, plus direct calls for account data and room creation).
 

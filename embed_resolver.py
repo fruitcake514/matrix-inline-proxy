@@ -55,6 +55,66 @@ def _vimeo_video_id(url):
     return match.group(1) if match else None
 
 
+def _final_url(url):
+    """Follow short/share redirects to their canonical URL."""
+    for method in ("HEAD", "GET"):
+        try:
+            req = urllib.request.Request(
+                url, headers={"User-Agent": USER_AGENT}, method=method
+            )
+            with urllib.request.urlopen(req, timeout=_TIMEOUT) as resp:
+                final = resp.geturl()
+            if final:
+                return final
+        except Exception:
+            continue
+    return url
+
+
+def _canonical_facebook_url(url):
+    parsed = urllib.parse.urlparse(url)
+    host = (parsed.hostname or "").lower()
+    target = url
+    if host in ("fb.watch", "www.fb.watch") or "/share/" in (parsed.path or ""):
+        target = _final_url(url)
+    final = urllib.parse.urlparse(target)
+    path = final.path or "/"
+    query = urllib.parse.parse_qs(final.query)
+    if "v" in query and query["v"]:
+        return "https://www.facebook.com%s?v=%s" % (
+            path,
+            urllib.parse.quote(query["v"][0], safe=""),
+        )
+    return "https://www.facebook.com" + path
+
+
+def _facebook_embed(url):
+    """Build a Facebook Video plugin iframe for a video/reel/share URL."""
+    parsed = urllib.parse.urlparse(url)
+    host = (parsed.hostname or "").lower()
+    if host not in (
+        "facebook.com",
+        "www.facebook.com",
+        "m.facebook.com",
+        "fb.com",
+        "www.fb.com",
+        "fb.watch",
+        "www.fb.watch",
+    ):
+        return None
+    canonical = _canonical_facebook_url(url)
+    query = urllib.parse.urlencode(
+        {
+            "href": canonical,
+            "show_text": "false",
+            "width": "560",
+        }
+    )
+    return {
+        "src": "https://www.facebook.com/plugins/video.php?" + query
+    }
+
+
 def resolve_embed(url):
     """Return embed information for a video URL, or None.
 
@@ -77,6 +137,16 @@ def resolve_embed(url):
         if video_id:
             return {"src": "https://player.vimeo.com/video/%s" % video_id}
         return None
+    if host in (
+        "facebook.com",
+        "www.facebook.com",
+        "m.facebook.com",
+        "fb.com",
+        "www.fb.com",
+        "fb.watch",
+        "www.fb.watch",
+    ):
+        return _facebook_embed(url)
 
     # Fall back to the provider's oEmbed endpoint.
     endpoint = _oembed_endpoint(host, url)

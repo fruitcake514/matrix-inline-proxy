@@ -190,6 +190,37 @@ class TestEmbedResolverIds(unittest.TestCase):
             _vimeo_video_id("https://player.vimeo.com/video/12345"), "12345"
         )
 
+    def test_facebook_direct_embed(self):
+        result = resolve_embed("https://www.facebook.com/reel/1206339331831979/")
+        self.assertIn(
+            "https://www.facebook.com/plugins/video.php?",
+            result["src"],
+        )
+        self.assertIn(
+            "href=https%3A%2F%2Fwww.facebook.com%2Freel%2F1206339331831979%2F",
+            result["src"],
+        )
+
+    def test_facebook_share_link_follows_redirect(self):
+        with mock.patch(
+            "embed_resolver._final_url",
+            return_value=(
+                "https://www.facebook.com/reel/1206339331831979/"
+                "?fs=e&rdid=abc&share_url=xyz"
+            ),
+        ) as final_url:
+            result = resolve_embed("https://www.facebook.com/share/v/18iNLgt6Xy/")
+        final_url.assert_called_once_with("https://www.facebook.com/share/v/18iNLgt6Xy/")
+        self.assertIn(
+            "href=https%3A%2F%2Fwww.facebook.com%2Freel%2F1206339331831979%2F",
+            result["src"],
+        )
+        self.assertNotIn("rdid", result["src"])
+
+    def test_facebook_watch_url_keeps_video_id(self):
+        result = resolve_embed("https://www.facebook.com/watch/?v=12345")
+        self.assertIn("v%3D12345", result["src"])
+
 
 if __name__ == "__main__":
     unittest.main()
