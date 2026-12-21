@@ -160,6 +160,7 @@ class VideoInlinePlugin:
         self.embed_room_topic = embed_room_topic
         self.since = None
         self._whoami_checked = False
+        self._embed_room_allowed_cache = {}
         self.processed = set()  # (event_id, key) pairs already handled
 
     # -- private embed room ------------------------------------------------
@@ -179,10 +180,35 @@ class VideoInlinePlugin:
             self.user_id = uid
         return self.user_id
 
+    def _embed_room_allowed(self, room_id):
+        """Refuse to use an encrypted embed room (we cannot send E2EE events)."""
+        if room_id in self._embed_room_allowed_cache:
+            return self._embed_room_allowed_cache[room_id]
+        try:
+            encrypted = self.client.is_room_encrypted(room_id)
+        except Exception as exc:
+            print(
+                "warning: could not check encryption of embed room %s: %s"
+                % (room_id, exc),
+                file=sys.stderr,
+            )
+            return True
+        if encrypted:
+            print(
+                "embed room %s is encrypted; this plugin cannot post E2EE "
+                "messages. Create an unencrypted private room and set "
+                "MATRIX_EMBED_ROOM to its full room ID." % room_id,
+                file=sys.stderr,
+            )
+            self._embed_room_allowed_cache[room_id] = False
+            return False
+        self._embed_room_allowed_cache[room_id] = True
+        return True
+
     def ensure_embed_room(self):
         """Find or create the private room that holds the embeds."""
         if self.embed_room:
-            return self.embed_room
+            return self.embed_room if self._embed_room_allowed(self.embed_room) else None
         if not self._resolve_user_id():
             print("could not determine user id for embed room", file=sys.stderr)
             return None
@@ -193,6 +219,8 @@ class VideoInlinePlugin:
         room_id = data.get("room_id") if isinstance(data, dict) else None
         if room_id:
             self.embed_room = room_id
+            if not self._embed_room_allowed(room_id):
+                return None
             print("using embed room %s (account data)" % room_id, flush=True)
             return room_id
         try:

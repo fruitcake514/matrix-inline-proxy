@@ -13,10 +13,14 @@ class FakeClient:
         self.created_rooms = []
         self.account_data = {}
         self.sync_calls = []
+        self.encrypted_rooms = set()
         self._token = 0
 
     def whoami(self):
         return {"user_id": self.user_id}
+
+    def is_room_encrypted(self, room_id):
+        return room_id in self.encrypted_rooms
 
     def get_account_data(self, user_id, data_type):
         if data_type in self.account_data:
@@ -198,6 +202,16 @@ class TestPluginHandling(unittest.TestCase):
         plugin = self.make_plugin(client, embed_room="!configured:example.org")
         plugin.run_once()
         self.assertEqual(client.sent[0][0], "!configured:example.org")
+
+    def test_encrypted_embed_room_is_refused(self):
+        client = FakeClient(
+            [{"!room:example.org": [message_event("https://youtu.be/abc")]}]
+        )
+        client.encrypted_rooms.add("!encrypted:example.org")
+        plugin = self.make_plugin(client, embed_room="!encrypted:example.org")
+        plugin.run_once()
+        self.assertEqual(client.sent, [])
+        self.assertEqual(client.created_rooms, [])
 
     def test_embed_room_messages_are_not_scanned(self):
         client = FakeClient(

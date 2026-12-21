@@ -20,6 +20,10 @@ DEFAULT_TIMEOUT = 30
 class MatrixClientError(Exception):
     """Raised when a Matrix API request fails."""
 
+    def __init__(self, message, status=None):
+        super().__init__(message)
+        self.status = status
+
 
 def _get_json(url, timeout):
     req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
@@ -76,7 +80,8 @@ class MatrixClient:
         except urllib.error.HTTPError as exc:
             detail = exc.read().decode("utf-8", "replace")
             raise MatrixClientError(
-                "%s %s -> HTTP %s: %s" % (method, path, exc.code, detail)
+                "%s %s -> HTTP %s: %s" % (method, path, exc.code, detail),
+                status=exc.code,
             ) from exc
         except Exception as exc:
             raise MatrixClientError("%s %s failed: %s" % (method, path, exc)) from exc
@@ -129,6 +134,22 @@ class MatrixClient:
         return self._request(
             "PUT", self._account_data_path(user_id, data_type), body=content
         )
+
+    def is_room_encrypted(self, room_id):
+        """Return True if the room has an m.room.encryption state event."""
+        path = (
+            API_PREFIX
+            + "rooms/"
+            + urllib.parse.quote(room_id, safe="")
+            + "/state/m.room.encryption"
+        )
+        try:
+            self._request("GET", path)
+        except MatrixClientError as exc:
+            if exc.status == 404:
+                return False
+            raise
+        return True
 
     def sync(self, since=None, timeout_ms=0, filter_dict=None):
         """Call ``/sync`` and return the raw sync response."""

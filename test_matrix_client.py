@@ -1,5 +1,6 @@
 """Tests for the Matrix HTTP client and homeserver resolution."""
 
+import io
 import json
 import unittest
 from unittest import mock
@@ -99,6 +100,26 @@ class TestMatrixClientRequests(unittest.TestCase):
         self.assertIn("/_matrix/client/v3/sync?", url)
         self.assertIn("since=b1", url)
         self.assertIn("filter=", url)
+
+    def test_is_room_encrypted(self):
+        client = MatrixClient("https://matrix.example.org", "TOKEN")
+        with mock.patch.object(
+            matrix_client.urllib.request,
+            "urlopen",
+            return_value=FakeResponse({"algorithm": "m.megolm.v1.aes-sha2"}),
+        ) as urlopen:
+            self.assertTrue(client.is_room_encrypted("!room:example.org"))
+        self.assertIn(
+            "/state/m.room.encryption", urlopen.call_args[0][0].full_url
+        )
+
+        error = matrix_client.urllib.error.HTTPError(
+            "https://matrix.example.org", 404, "Not Found", {}, io.BytesIO(b"{}")
+        )
+        with mock.patch.object(
+            matrix_client.urllib.request, "urlopen", side_effect=error
+        ):
+            self.assertFalse(client.is_room_encrypted("!room:example.org"))
 
 
 class TestEmbedResolverIds(unittest.TestCase):

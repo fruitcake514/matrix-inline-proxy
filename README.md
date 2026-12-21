@@ -170,6 +170,10 @@ docker run -v "$PWD/config.json:/app/config.json:ro" matrix-video-embed
 - The plugin is a plain Matrix client. It cannot read or send in end-to-end
   encrypted rooms (events are ciphertext); unencrypted rooms work as-is. The
   auto-created embed room is unencrypted so the plugin can post to it.
+- If `MATRIX_EMBED_ROOM` points at an encrypted room, the plugin detects it
+  and refuses to post (it cannot create E2EE events). Create the embed room
+  with encryption **off**; Matrix cannot disable encryption on an existing
+  room, so make a new unencrypted private room if needed.
 - Media copied into the embed room references the original `mxc://` URL; no
   media is downloaded or re-uploaded by the plugin.
 - Embed resolution is best-effort: YouTube and Vimeo are resolved directly,
