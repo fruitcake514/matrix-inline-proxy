@@ -19,6 +19,11 @@ embed room:
   for providers with a direct embed (YouTube, Vimeo) or oEmbed HTML (e.g.
   TikTok). No video is downloaded and nothing is stored on the server.
 
+Every embed includes an **"Open original message"** link
+(`https://matrix.to/#/<room id>/<event id>?via=<server>`) in both the HTML and
+the plain-text `body`, so from the private room you can jump straight back to
+the original room and message and reply there.
+
 No bot account, appservice registration, `yt-dlp`, or `ffmpeg` is required. The
 plugin uses an access token for **your** account and only ever writes into the
 private embed room, so other room members never see the embeds, extra messages,
@@ -26,14 +31,16 @@ or notifications.
 
 ## How the private embed room works
 
-- On first use the plugin creates a private room named **"Video embeds"**
-  (`preset: trusted_private_chat`, `visibility: private`, no invites), so only
-  your account is in it.
-- The room ID is saved in your account data under `org.matrix.video_embed` and
-  reused on restart.
-- You can point it at an existing private room with `MATRIX_EMBED_ROOM` /
-  `embed_room` / `--embed-room`, or rename the auto-created room with
-  `MATRIX_EMBED_ROOM_NAME`.
+- **If you do not specify a room**, on first use the plugin creates a private
+  room named **"Video embeds"** (`preset: trusted_private_chat`,
+  `visibility: private`, no invites), so only your account is in it, and saves
+  its room ID in your account data under `org.matrix.video_embed` for reuse.
+- **To use a room you created yourself**, copy its room ID (in Element: Room
+  settings → Advanced → Internal room ID, e.g.
+  `!abcdef:continuwuity.org`) and set `MATRIX_EMBED_ROOM` / `embed_room` /
+  `--embed-room` to it. The plugin will use it as-is and will not create or
+  save a room. Auto-creation remains the fallback whenever no room is given.
+- You can rename the auto-created room with `MATRIX_EMBED_ROOM_NAME`.
 - The embed room is never scanned for links, so the plugin can safely process
   messages from every sender — including messages you send yourself — without
   loops.
@@ -59,7 +66,8 @@ or notifications.
      `https://player.vimeo.com/video/<id>`
    - Other hosts → that host's oEmbed endpoint (e.g. TikTok's public oEmbed),
      used only if the response contains an `<iframe>`.
-6. The message is sent to the private embed room. Processed
+6. The message is sent to the private embed room, with a matrix.to permalink
+   back to the original room and message (`Open original message`). Processed
    `(event_id, url|m.video)` pairs are remembered in memory to avoid
    duplicates.
 

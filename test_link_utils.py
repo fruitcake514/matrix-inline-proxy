@@ -73,6 +73,19 @@ class TestBuildContent(unittest.TestCase):
         # The link is still present.
         self.assertIn('<a href="https://youtu.be/abc"', content["formatted_body"])
 
+    def test_original_message_permalink(self):
+        permalink = "https://matrix.to/#/!room:example.org/$evt?via=example.org"
+        content = build_content(
+            "https://youtu.be/abc",
+            {"src": "https://www.youtube.com/embed/abc"},
+            permalink,
+        )
+        self.assertIn(permalink, content["body"])
+        self.assertIn(
+            '<a href="%s">Open original message</a>' % permalink,
+            content["formatted_body"],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

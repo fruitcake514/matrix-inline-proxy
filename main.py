@@ -20,6 +20,7 @@ import json
 import os
 import sys
 import time
+import urllib.parse
 
 from embed_resolver import iframe_html_from_src, resolve_embed
 from link_utils import extract_urls, is_video_link
@@ -55,7 +56,19 @@ def load_config(path):
         return json.load(f)
 
 
-def build_content(url, embed):
+def message_permalink(room_id, event_id):
+    """Build a matrix.to permalink for a room event (opens room + message)."""
+    if not room_id or not event_id:
+        return None
+    link = "https://matrix.to/#/%s/%s" % (room_id, event_id)
+    if ":" in room_id:
+        server = room_id.split(":", 1)[1]
+        if server:
+            link += "?via=" + urllib.parse.quote(server, safe="")
+    return link
+
+
+def build_content(url, embed, permalink=None):
     """Build the content of the outgoing link message."""
     safe_url = html.escape(url, quote=True)
     parts = ['<p><a href="%s">%s</a></p>' % (safe_url, html.escape(url))]
@@ -66,9 +79,16 @@ def build_content(url, embed):
         elif "html" in embed:
             # oEmbed HTML comes from the provider; keep as-is.
             parts.append(embed["html"])
+    body = url
+    if permalink:
+        safe_link = html.escape(permalink, quote=True)
+        parts.append(
+            '<p><a href="%s">Open original message</a></p>' % safe_link
+        )
+        body = "%s\n\nOpen original message: %s" % (url, permalink)
     return {
         "msgtype": "m.text",
-        "body": url,
+        "body": body,
         "format": "org.matrix.custom.html",
         "formatted_body": "".join(parts),
     }
@@ -88,7 +108,7 @@ def collect_video_urls(event):
     return [url for url in urls if is_video_link(url)]
 
 
-def attached_video_content(event):
+def attached_video_content(event, permalink=None):
     """If the event already carries an m.video with an mxc URL, return a copy."""
     content = event.get("content", {})
     if content.get("msgtype") != "m.video":
@@ -102,9 +122,10 @@ def attached_video_content(event):
     )
     if url is None and not has_file:
         return None
+    caption = content.get("body") or content.get("filename") or "video"
     forwarded = {
         "msgtype": "m.video",
-        "body": content.get("body") or content.get("filename") or "video",
+        "body": caption,
     }
     if url is not None:
         forwarded["url"] = url
@@ -113,6 +134,17 @@ def attached_video_content(event):
     for key in ("filename", "info"):
         if key in content:
             forwarded[key] = content[key]
+    if permalink:
+        safe_link = html.escape(permalink, quote=True)
+        forwarded["body"] = "%s\n\nOpen original message: %s" % (
+            caption,
+            permalink,
+        )
+        forwarded["format"] = "org.matrix.custom.html"
+        forwarded["formatted_body"] = '%s<br><a href="%s">Open original message</a>' % (
+            html.escape(caption),
+            safe_link,
+        )
     return forwarded
 
 
@@ -161,6 +193,7 @@ class VideoInlinePlugin:
         room_id = data.get("room_id") if isinstance(data, dict) else None
         if room_id:
             self.embed_room = room_id
+            print("using embed room %s (account data)" % room_id, flush=True)
             return room_id
         try:
             room_id = self.client.create_room(
@@ -173,6 +206,10 @@ class VideoInlinePlugin:
             print("failed to create embed room: no room_id returned", file=sys.stderr)
             return None
         self.embed_room = room_id
+        print(
+            "created private embed room %s (%s)" % (room_id, self.embed_room_name),
+            flush=True,
+        )
         try:
             self.client.set_account_data(
                 self.user_id, ACCOUNT_DATA_TYPE, {"room_id": room_id}
@@ -213,15 +250,17 @@ class VideoInlinePlugin:
     def handle_event(self, event):
         if not self.should_handle(event):
             return
-        event_id = event.get("event_id", "")
+        raw_event_id = event.get("event_id", "")
+        event_id = raw_event_id
         if not event_id and event.get("type") == "m.room.message":
             # still allow events without an id, just dedupe by content
             event_id = "%s:%s" % (
                 event.get("sender", ""),
                 event.get("origin_server_ts", ""),
             )
+        permalink = message_permalink(event.get("room_id"), raw_event_id)
 
-        video = attached_video_content(event)
+        video = attached_video_content(event, permalink)
         urls = [] if video is not None else collect_video_urls(event)
         if video is None and not urls:
             return
@@ -242,7 +281,7 @@ class VideoInlinePlugin:
                 continue
             self._remember(key)
             embed = resolve_embed(url)
-            self._send(build_content(url, embed))
+            self._send(build_content(url, embed, permalink))
 
     # -- main loop ---------------------------------------------------------
 

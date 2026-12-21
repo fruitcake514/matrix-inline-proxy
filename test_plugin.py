@@ -88,7 +88,11 @@ class TestPluginHandling(unittest.TestCase):
         self.assertIn(
             "https://www.youtube.com/embed/abc123", content["formatted_body"]
         )
-        self.assertEqual(content["body"], "https://www.youtube.com/watch?v=abc123")
+        self.assertTrue(content["body"].startswith("https://www.youtube.com/watch?v=abc123\n\n"))
+        link = "https://matrix.to/#/!room:example.org/$event1?via=example.org"
+        self.assertIn(link, content["body"])
+        self.assertIn('href="%s"' % link, content["formatted_body"])
+        self.assertIn("Open original message", content["formatted_body"])
 
     def test_no_video_link_no_message(self):
         client = FakeClient(
@@ -166,8 +170,13 @@ class TestPluginHandling(unittest.TestCase):
         self.assertEqual(room_id, "!embed:example.org")
         self.assertEqual(content["msgtype"], "m.video")
         self.assertEqual(content["url"], "mxc://example.org/abc123")
-        self.assertEqual(content["body"], "clip.mp4")
         self.assertEqual(content["info"]["mimetype"], "video/mp4")
+        link = "https://matrix.to/#/!room:example.org/$vid1?via=example.org"
+        self.assertIn("clip.mp4", content["body"])
+        self.assertIn(link, content["body"])
+        self.assertEqual(content["format"], "org.matrix.custom.html")
+        self.assertIn('href="%s"' % link, content["formatted_body"])
+        self.assertIn("Open original message", content["formatted_body"])
 
     def test_existing_embed_room_reused(self):
         client = FakeClient(
@@ -217,7 +226,7 @@ class TestPluginHandling(unittest.TestCase):
         self.assertIsNotNone(plugin.since)
         plugin.run_once(process_initial=False)
         self.assertEqual(len(client.sent), 1)
-        self.assertEqual(client.sent[0][1]["body"], "https://youtu.be/new")
+        self.assertTrue(client.sent[0][1]["body"].startswith("https://youtu.be/new\n\n"))
 
     def test_rooms_filter(self):
         client = FakeClient(
@@ -233,7 +242,25 @@ class TestPluginHandling(unittest.TestCase):
         plugin = self.make_plugin(client, rooms=["!watched:example.org"])
         plugin.run_once()
         self.assertEqual(len(client.sent), 1)
-        self.assertEqual(client.sent[0][1]["body"], "https://youtu.be/abc")
+        self.assertTrue(client.sent[0][1]["body"].startswith("https://youtu.be/abc\n\n"))
+        self.assertIn("!watched:example.org", client.sent[0][1]["body"])
+
+    def test_main_daemon_does_not_create_embed_room_when_configured(self):
+        client = FakeClient([{}])
+        plugin = self.make_plugin(client, embed_room="!mine:example.org")
+        plugin.run_once(process_initial=False)
+        self.assertEqual(client.created_rooms, [])
+        self.assertEqual(client.account_data, {})
+
+    def test_message_permalink(self):
+        from main import message_permalink
+
+        self.assertEqual(
+            message_permalink("!room:example.org", "$evt"),
+            "https://matrix.to/#/!room:example.org/$evt?via=example.org",
+        )
+        self.assertIsNone(message_permalink("!room:example.org", ""))
+        self.assertIsNone(message_permalink(None, "$evt"))
 
     def test_attached_video_content_requires_mxc(self):
         self.assertIsNone(
