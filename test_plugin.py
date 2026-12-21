@@ -203,6 +203,33 @@ class TestPluginHandling(unittest.TestCase):
         plugin.run_once()
         self.assertEqual(client.sent[0][0], "!configured:example.org")
 
+    def test_stale_account_data_embed_room_is_replaced(self):
+        client = FakeClient(
+            [{"!room:example.org": [message_event("https://youtu.be/abc")]}]
+        )
+        client.account_data["org.matrix.video_embed"] = {
+            "room_id": "!deleted:example.org"
+        }
+        client.joined_rooms = lambda: ["!room:example.org", "!embed:example.org"]
+        plugin = self.make_plugin(client)
+        plugin.run_once()
+        self.assertEqual(len(client.created_rooms), 1)
+        self.assertEqual(
+            client.account_data["org.matrix.video_embed"],
+            {"room_id": "!embed:example.org"},
+        )
+        self.assertEqual(client.sent[0][0], "!embed:example.org")
+
+    def test_configured_embed_room_not_joined_is_not_created(self):
+        client = FakeClient(
+            [{"!room:example.org": [message_event("https://youtu.be/abc")]}]
+        )
+        client.joined_rooms = lambda: ["!room:example.org"]
+        plugin = self.make_plugin(client, embed_room="!configured:example.org")
+        plugin.run_once()
+        self.assertEqual(client.created_rooms, [])
+        self.assertEqual(client.sent, [])
+
     def test_encrypted_embed_room_is_refused_without_e2ee(self):
         client = FakeClient(
             [{"!room:example.org": [message_event("https://youtu.be/abc")]}]

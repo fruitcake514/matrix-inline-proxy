@@ -9,9 +9,9 @@ outgoing messages for encrypted rooms.
 """
 
 import asyncio
+import json
 import os
 import sys
-import time
 
 from nio import (
     AsyncClient,
@@ -29,7 +29,8 @@ from matrix_client import API_PREFIX, MatrixClient, MatrixClientError
 
 MAX_PENDING_ENCRYPTED = 500
 DEFAULT_CRYPTO_KEY = "matrix-video-embed"
-KEY_REQUEST_RETRY_SECONDS = 300
+MAX_KEY_RECOVERY_ATTEMPTS = 2
+UNDECRYPTABLE_STATE_FILE = "undecryptable_rooms.json"
 
 
 class NioMatrixClient:
@@ -58,7 +59,9 @@ class NioMatrixClient:
         self._client = None
         self._pending_encrypted = []
         self._warned_encrypted = set()
-        self._key_request_times = {}
+        self._key_request_attempts = {}
+        self._abandoned_rooms = set()
+        self._load_undecryptable_state()
         self._initialize(device_id)
 
     # -- setup / teardown --------------------------------------------------
@@ -249,18 +252,16 @@ class NioMatrixClient:
             return response
 
         response = self._run(_do_sync())
-        raw, undecrypted = self._sync_to_raw(
-            response, incremental=since is not None
-        )
-        if undecrypted:
+        raw = self._sync_to_raw(response, incremental=since is not None)
+        self._retry_pending_encrypted(raw)
+        if self._pending_encrypted:
             try:
-                self._run(self._request_missing_keys(undecrypted))
+                self._run(self._request_missing_keys())
             except Exception as exc:
                 print(
                     "warning: could not request missing room keys: %s" % exc,
                     file=sys.stderr,
                 )
-        self._retry_pending_encrypted(raw)
         return raw
 
     # -- E2EE maintenance --------------------------------------------------
@@ -431,7 +432,6 @@ class NioMatrixClient:
             "next_batch": getattr(response, "next_batch", ""),
             "rooms": {"join": {}},
         }
-        undecrypted = []
         rooms = getattr(response, "rooms", None)
         join = getattr(rooms, "join", None) or {}
         for room_id, room_info in join.items():
@@ -439,10 +439,8 @@ class NioMatrixClient:
             timeline = getattr(room_info, "timeline", None)
             for event in getattr(timeline, "events", None) or []:
                 if isinstance(event, MegolmEvent):
-                    if incremental:
+                    if incremental and room_id not in self._abandoned_rooms:
                         self._remember_pending_encrypted(room_id, event)
-                        self._warn_encrypted_once(room_id, event)
-                        undecrypted.append((room_id, event))
                     converted = self._event_to_raw(event, room_id)
                     if converted:
                         events.append(converted)
@@ -451,7 +449,7 @@ class NioMatrixClient:
                 if converted:
                     events.append(converted)
             raw["rooms"]["join"][room_id] = {"timeline": {"events": events}}
-        return raw, undecrypted
+        return raw
 
     def _remember_pending_encrypted(self, room_id, event):
         event_id = getattr(event, "event_id", None)
@@ -464,59 +462,169 @@ class NioMatrixClient:
             self._pending_encrypted.pop(0)
         self._pending_encrypted.append((room_id, event))
 
-    def _warn_encrypted_once(self, room_id, event):
-        session_id = getattr(event, "session_id", None) or getattr(
-            event, "event_id", ""
-        )
-        key = (room_id, session_id)
-        if key in self._warned_encrypted:
+    def _undecryptable_state_path(self):
+        store_path = getattr(self, "store_path", None)
+        if not store_path:
+            return None
+        return os.path.join(store_path, UNDECRYPTABLE_STATE_FILE)
+
+    def _load_undecryptable_state(self):
+        path = self._undecryptable_state_path()
+        if not path or not os.path.isfile(path):
             return
-        self._warned_encrypted.add(key)
+        try:
+            with open(path, encoding="utf-8") as f:
+                data = json.load(f)
+        except Exception as exc:
+            print(
+                "warning: could not read %s: %s" % (path, exc),
+                file=sys.stderr,
+            )
+            return
+        if not isinstance(data, dict):
+            return
+        attempts = data.get("attempts")
+        if isinstance(attempts, dict):
+            for room_id, value in attempts.items():
+                if (
+                    isinstance(room_id, str)
+                    and isinstance(value, int)
+                    and value > 0
+                ):
+                    self._key_request_attempts[room_id] = value
+        abandoned = data.get("abandoned")
+        if isinstance(abandoned, (list, tuple)):
+            self._abandoned_rooms.update(
+                room_id for room_id in abandoned if isinstance(room_id, str)
+            )
+
+    def _save_undecryptable_state(self):
+        path = self._undecryptable_state_path()
+        if not path:
+            return
+        parent = os.path.dirname(path)
+        if not parent or not os.path.isdir(parent):
+            return
+        data = {
+            "attempts": dict(self._key_request_attempts),
+            "abandoned": sorted(self._abandoned_rooms),
+        }
+        tmp = path + ".tmp"
+        try:
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(data, f, indent=2, sort_keys=True)
+            os.replace(tmp, path)
+        except OSError as exc:
+            print(
+                "warning: could not save undecryptable room state: %s" % exc,
+                file=sys.stderr,
+            )
+
+    def _discard_outgoing_key_request(self, olm, session_id):
+        outgoing = getattr(olm, "outgoing_key_requests", None)
+        if not isinstance(outgoing, dict):
+            return
+        old = outgoing.pop(session_id, None)
+        if old is None:
+            return
+        store = getattr(olm, "store", None)
+        remove = getattr(store, "remove_outgoing_key_request", None)
+        if callable(remove):
+            try:
+                remove(old)
+            except Exception:
+                pass
+
+    def _abandon_room(self, room_id):
+        if room_id in self._abandoned_rooms:
+            return
+        self._abandoned_rooms.add(room_id)
+        self._key_request_attempts.pop(room_id, None)
+        self._pending_encrypted = [
+            (pending_room, event)
+            for pending_room, event in self._pending_encrypted
+            if pending_room != room_id
+        ]
+        self._save_undecryptable_state()
         print(
-            "could not decrypt encrypted messages for session %s in %s yet; "
-            "requesting the room key from your other devices (make sure one of "
-            "them shares keys with the plugin's device)"
-            % (session_id, room_id),
+            "could not decrypt encrypted messages in %s after %d attempts; "
+            "giving up on encrypted messages in this room"
+            % (room_id, MAX_KEY_RECOVERY_ATTEMPTS),
             file=sys.stderr,
         )
 
-    async def _request_missing_keys(self, events):
-        """Ask our other devices to share missing Megolm sessions.
+    async def _request_missing_keys(self):
+        """Try at most twice per room to get missing Megolm keys.
 
-        matrix-nio does not automatically send m.room_key_request for
-        undecryptable timeline events. Without a request it also refuses to
-        accept forwarded keys, so new devices would never receive old
-        sessions from the operator's other clients.
+        When an encrypted event cannot be decrypted, request its room key from
+        the operator's other devices. If the room still cannot be decrypted
+        after two attempts, abandon it: pending events are dropped and no more
+        key requests or warnings are made for that room.
         """
-        olm = self._client.olm
+        olm = getattr(self._client, "olm", None)
         if not olm:
             return
         store = getattr(olm, "inbound_group_store", None)
-        outgoing = getattr(olm, "outgoing_key_requests", {})
-        now = time.monotonic()
-        for room_id, event in events:
-            session_id = getattr(event, "session_id", None)
-            sender_key = getattr(event, "sender_key", None)
-            if not session_id or not sender_key:
+        by_room = {}
+        for room_id, event in list(self._pending_encrypted):
+            if room_id in self._abandoned_rooms:
                 continue
-            if store is not None and store.get(room_id, sender_key, session_id):
+            by_room.setdefault(room_id, []).append(event)
+        for room_id, events in by_room.items():
+            missing = []
+            seen_sessions = set()
+            for event in events:
+                session_id = getattr(event, "session_id", None)
+                sender_key = getattr(event, "sender_key", None)
+                if not session_id or not sender_key:
+                    continue
+                if (
+                    store is not None
+                    and store.get(room_id, sender_key, session_id) is not None
+                ):
+                    continue
+                if session_id in seen_sessions:
+                    continue
+                seen_sessions.add(session_id)
+                missing.append(event)
+            if not missing:
+                if self._key_request_attempts.pop(room_id, None) is not None:
+                    self._save_undecryptable_state()
                 continue
-            if session_id in outgoing:
+            attempts = self._key_request_attempts.get(room_id, 0)
+            if attempts >= MAX_KEY_RECOVERY_ATTEMPTS:
+                self._abandon_room(room_id)
                 continue
-            last = self._key_request_times.get(session_id)
-            if last is not None and now - last < KEY_REQUEST_RETRY_SECONDS:
-                continue
-            self._key_request_times[session_id] = now
-            try:
-                event.room_id = room_id
-                response = await self._client.request_room_key(event)
-                self._warn_e2ee_response(response, "room key request")
-            except Exception as exc:
+            attempts += 1
+            self._key_request_attempts[room_id] = attempts
+            self._save_undecryptable_state()
+            if attempts == 1:
                 print(
-                    "warning: could not request room key for session %s in "
-                    "%s: %s" % (session_id, room_id, exc),
+                    "could not decrypt encrypted messages in %s; requesting "
+                    "the room key from your other devices (attempt 1/%d)"
+                    % (room_id, MAX_KEY_RECOVERY_ATTEMPTS),
                     file=sys.stderr,
                 )
+            else:
+                print(
+                    "still could not decrypt encrypted messages in %s; "
+                    "retrying the room key request (attempt %d/%d)"
+                    % (room_id, attempts, MAX_KEY_RECOVERY_ATTEMPTS),
+                    file=sys.stderr,
+                )
+            for event in missing:
+                session_id = event.session_id
+                try:
+                    event.room_id = room_id
+                    self._discard_outgoing_key_request(olm, session_id)
+                    response = await self._client.request_room_key(event)
+                    self._warn_e2ee_response(response, "room key request")
+                except Exception as exc:
+                    print(
+                        "warning: could not request room key for session %s "
+                        "in %s: %s" % (session_id, room_id, exc),
+                        file=sys.stderr,
+                    )
 
     def _retry_pending_encrypted(self, raw):
         olm = getattr(self._client, "olm", None)
@@ -524,7 +632,10 @@ class NioMatrixClient:
             return
         store = getattr(olm, "inbound_group_store", None)
         remaining = []
+        recovered_rooms = set()
         for room_id, event in self._pending_encrypted:
+            if room_id in self._abandoned_rooms:
+                continue
             sender_key = getattr(event, "sender_key", None)
             session_id = getattr(event, "session_id", None)
             # Skip sessions we still have no key for without calling
@@ -556,7 +667,17 @@ class NioMatrixClient:
                 .setdefault("events", [])
             )
             timeline.append(converted)
+            recovered_rooms.add(room_id)
         self._pending_encrypted = remaining
+        remaining_rooms = {room_id for room_id, _ in remaining}
+        cleared = False
+        for room_id in recovered_rooms - remaining_rooms:
+            if room_id in self._abandoned_rooms:
+                continue
+            if self._key_request_attempts.pop(room_id, None) is not None:
+                cleared = True
+        if cleared:
+            self._save_undecryptable_state()
 
 
 def login_with_password(

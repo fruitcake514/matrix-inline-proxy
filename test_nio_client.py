@@ -32,7 +32,8 @@ def make_http_client():
     client._client = None
     client._pending_encrypted = []
     client._warned_encrypted = set()
-    client._key_request_times = {}
+    client._key_request_attempts = {}
+    client._abandoned_rooms = set()
     client._loop = asyncio.new_event_loop()
     return client
 
@@ -398,7 +399,7 @@ class TestNioMatrixClient(unittest.TestCase):
         self.assertIn("https://youtu.be/secret", bodies)
         self.assertEqual(client._pending_encrypted, [])
 
-    def test_missing_room_key_is_requested_once_without_log_spam(self):
+    def test_missing_room_key_is_requested_twice_then_room_abandoned(self):
         client = self.track(make_http_client())
         encrypted_dict = {
             "type": "m.room.encrypted",
@@ -454,15 +455,66 @@ class TestNioMatrixClient(unittest.TestCase):
 
         client._client = FakeNio()
         client.sync(since="b1")
-        client.sync(since="b2")
-        client.sync(since="b3")
         self.assertEqual(
             requested, [("!enc:example.org", "MISSINGSESSION")]
         )
-        # Pending event is kept, without calling nio's decrypt (which logs a
-        # warning pair on every poll) or duplicating the key request.
         self.assertEqual(len(client._pending_encrypted), 1)
+        self.assertEqual(client._key_request_attempts, {"!enc:example.org": 1})
+
+        client.sync(since="b2")
+        self.assertEqual(
+            requested,
+            [
+                ("!enc:example.org", "MISSINGSESSION"),
+                ("!enc:example.org", "MISSINGSESSION"),
+            ],
+        )
+        self.assertEqual(len(client._pending_encrypted), 1)
+        self.assertEqual(client._key_request_attempts, {"!enc:example.org": 2})
+
+        # Third sync gives up on the room, even if more encrypted events arrive.
+        client.sync(since="b3")
+        self.assertEqual(
+            requested,
+            [
+                ("!enc:example.org", "MISSINGSESSION"),
+                ("!enc:example.org", "MISSINGSESSION"),
+            ],
+        )
+        self.assertEqual(client._pending_encrypted, [])
+        self.assertIn("!enc:example.org", client._abandoned_rooms)
+
+        with mock.patch("sys.stderr") as stderr:
+            client.sync(since="b4")
+            client.sync(since="b5")
+            self.assertEqual(stderr.write.call_count, 0)
+        self.assertEqual(
+            requested,
+            [
+                ("!enc:example.org", "MISSINGSESSION"),
+                ("!enc:example.org", "MISSINGSESSION"),
+            ],
+        )
+        self.assertEqual(client._pending_encrypted, [])
         self.assertEqual(decrypt_calls, [])
+
+    def test_abandoned_rooms_are_persisted(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            first = self.track(make_http_client())
+            first.store_path = tmp
+            first._key_request_attempts = {"!other:example.org": 1}
+            first._abandoned_rooms = {"!enc:example.org"}
+            first._save_undecryptable_state()
+
+            second = self.track(make_http_client())
+            second.store_path = tmp
+            second._key_request_attempts = {}
+            second._abandoned_rooms = set()
+            second._load_undecryptable_state()
+            self.assertEqual(second._abandoned_rooms, {"!enc:example.org"})
+            self.assertEqual(
+                second._key_request_attempts, {"!other:example.org": 1}
+            )
 
     def test_e2ee_store_is_created_and_reused(self):
         with tempfile.TemporaryDirectory() as tmp:

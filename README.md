@@ -113,29 +113,33 @@ from this session" enabled. In Element this is under Settings → Security &
 Privacy → Encryption; if it is enabled, turn it off (or otherwise allow the
 `matrix-video-embed` device to receive keys).
 
-When the plugin sees an encrypted event it cannot decrypt yet, it sends an
-`m.room_key_request` to your account's other devices and logs (once per
-missing session):
+When the plugin sees an encrypted event it cannot decrypt, it requests the
+room key from your account's other devices and retries on the next sync. It
+makes at most **two** attempts per room. If the room still cannot be
+decrypted, the plugin logs one final message:
 
 ```
-could not decrypt encrypted messages for session ... in !room yet; requesting the room key from your other devices ...
+could not decrypt encrypted messages in !room after 2 attempts; giving up on encrypted messages in this room
 ```
 
-Your other Matrix client (e.g. Element) answers with a forwarded room key.
+and never tries that room again: pending events are dropped and no further
+key requests or decryption retries are made for it. Abandoned rooms are saved
+in `undecryptable_rooms.json` inside the crypto store volume
+(`/app/store`), so the decision survives restarts. To retry such a room later,
+stop the container, delete `/app/store/undecryptable_rooms.json` from the
+`matrix-video-embed-store` volume, and start it again.
+
 The plugin automatically marks your own account's devices as trusted in its
-crypto store so it can accept those forwarded keys (it cannot perform
-interactive emoji/SAS verification). The plugin then retries recent events
-as keys arrive; events that never receive a key cannot be embedded. Missing
-sessions are retried silently, so they do not flood logs on every poll.
-
-Because the plugin device is unverified, the sharing client must allow
-sharing room keys with unverified sessions. Make sure your other client does
-not have "Never send encrypted messages to unverified sessions from this
+crypto store so it can accept forwarded keys (it cannot perform interactive
+emoji/SAS verification). Because the plugin device is unverified, the
+sharing client must allow sharing room keys with unverified sessions. Make
+sure your other client (e.g. Element) is online during those two attempts and
+does not have "Never send encrypted messages to unverified sessions from this
 session" enabled. In Element this is under Settings → Security & Privacy →
-Encryption; if it is enabled, turn it off (or otherwise allow the
-`matrix-video-embed` device to receive keys). If an old encrypted event comes
-from another member's bot and no device of yours has its key, it can only be
-decrypted after that bot's client shares the session with the plugin device.
+Encryption. If an encrypted event comes from another member's bot and no
+device of yours has its key, it can only be decrypted if that bot's client
+shares the session with the plugin device; otherwise the room will be
+abandoned after the two attempts.
 
 ### Sending into an encrypted embed room
 
@@ -152,6 +156,9 @@ room ID.
   room named **"Video embeds"** (`preset: trusted_private_chat`,
   `visibility: private`, no invites), so only your account is in it, and saves
   its room ID in your account data under `org.matrix.video_embed` for reuse.
+  If that saved room is no longer joined (for example you deleted or left it),
+  the plugin logs a warning and creates a fresh private embed room instead of
+  trying to send into the old one.
 - **To use a room you created yourself**, copy its room ID (in Element: Room
   settings → Advanced → Internal room ID, e.g.
   `!abcdef:continuwuity.org` — include the `:server` part) and set

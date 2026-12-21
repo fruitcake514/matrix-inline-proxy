@@ -209,9 +209,34 @@ class VideoInlinePlugin:
         self._embed_room_allowed_cache[room_id] = True
         return True
 
+    def _room_is_joined(self, room_id):
+        """Return True/False if known, or None when membership cannot be checked."""
+        joined_rooms = getattr(self.client, "joined_rooms", None)
+        if not callable(joined_rooms):
+            return None
+        try:
+            joined = joined_rooms()
+        except Exception as exc:
+            print(
+                "warning: could not list joined rooms to verify embed room %s: %s"
+                % (room_id, exc),
+                file=sys.stderr,
+            )
+            return None
+        if not isinstance(joined, (list, tuple, set)):
+            return None
+        return room_id in joined
+
     def ensure_embed_room(self):
         """Find or create the private room that holds the embeds."""
         if self.embed_room:
+            if self._room_is_joined(self.embed_room) is False:
+                print(
+                    "embed room %s is not joined by this account; set "
+                    "MATRIX_EMBED_ROOM to a room you are in" % self.embed_room,
+                    file=sys.stderr,
+                )
+                return None
             return self.embed_room if self._embed_room_allowed(self.embed_room) else None
         if not self._resolve_user_id():
             print("could not determine user id for embed room", file=sys.stderr)
@@ -222,11 +247,20 @@ class VideoInlinePlugin:
             data = None
         room_id = data.get("room_id") if isinstance(data, dict) else None
         if room_id:
-            self.embed_room = room_id
-            if not self._embed_room_allowed(room_id):
-                return None
-            print("using embed room %s (account data)" % room_id, flush=True)
-            return room_id
+            if self._room_is_joined(room_id) is False:
+                # The previous embed room was deleted or left; the homeserver
+                # rejects sends to it (e.g. "room of unknown version").
+                print(
+                    "stored embed room %s is no longer joined; creating a new "
+                    "private embed room" % room_id,
+                    file=sys.stderr,
+                )
+            else:
+                self.embed_room = room_id
+                if not self._embed_room_allowed(room_id):
+                    return None
+                print("using embed room %s (account data)" % room_id, flush=True)
+                return room_id
         try:
             room_id = self.client.create_room(
                 self.embed_room_name, topic=self.embed_room_topic
