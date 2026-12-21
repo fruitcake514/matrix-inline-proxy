@@ -1,0 +1,14 @@
+services:
+  matrix-video-embed:
+    build:
+      context: https://github.com/fruitcake514/matrix-inline-proxy
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    environment:
+      MATRIX_HOMESERVER: ${MATRIX_HOMESERVER:-https://continuwuity.org}
+      # Required: an access token for the operator's account.
+      MATRIX_ACCESS_TOKEN: ${MATRIX_ACCESS_TOKEN:?set MATRIX_ACCESS_TOKEN}
+      # Optional: restrict to specific rooms (comma-separated).
+      # MATRIX_ROOMS: "!room1:example.org,!room2:example.org"
+      # Optional: poll interval in seconds (default 5).
+      # MATRIX_POLL_INTERVAL: 5

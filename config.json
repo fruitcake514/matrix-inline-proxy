@@ -1,0 +1,7 @@
+{
+  "homeserver": "https://continuwuity.org",
+  "access_token": "YOUR_ACCESS_TOKEN",
+  "user_id": "@bot:example.org",
+  "rooms": [],
+  "poll_interval": 5
+}
