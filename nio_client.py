@@ -11,6 +11,7 @@ outgoing messages for encrypted rooms.
 import asyncio
 import os
 import sys
+import time
 
 from nio import (
     AsyncClient,
@@ -28,6 +29,7 @@ from matrix_client import API_PREFIX, MatrixClient, MatrixClientError
 
 MAX_PENDING_ENCRYPTED = 500
 DEFAULT_CRYPTO_KEY = "matrix-video-embed"
+KEY_REQUEST_RETRY_SECONDS = 300
 
 
 class NioMatrixClient:
@@ -56,6 +58,7 @@ class NioMatrixClient:
         self._client = None
         self._pending_encrypted = []
         self._warned_encrypted = set()
+        self._key_request_times = {}
         self._initialize(device_id)
 
     # -- setup / teardown --------------------------------------------------
@@ -246,7 +249,17 @@ class NioMatrixClient:
             return response
 
         response = self._run(_do_sync())
-        raw = self._sync_to_raw(response, incremental=since is not None)
+        raw, undecrypted = self._sync_to_raw(
+            response, incremental=since is not None
+        )
+        if undecrypted:
+            try:
+                self._run(self._request_missing_keys(undecrypted))
+            except Exception as exc:
+                print(
+                    "warning: could not request missing room keys: %s" % exc,
+                    file=sys.stderr,
+                )
         self._retry_pending_encrypted(raw)
         return raw
 
@@ -269,6 +282,41 @@ class NioMatrixClient:
                     self._warn_e2ee_response(resp, "to-device send")
         except Exception as exc:
             print("warning: E2EE key maintenance failed: %s" % exc, file=sys.stderr)
+        try:
+            self._trust_own_devices(client)
+        except Exception as exc:
+            print(
+                "warning: could not update own-device trust: %s" % exc,
+                file=sys.stderr,
+            )
+
+    def _trust_own_devices(self, client):
+        """Mark the operator's other devices as verified in our store.
+
+        matrix-nio only accepts m.forwarded_room_key events (how another
+        Element session answers our room key request) from a device that is
+        marked verified and belongs to the same user. This plugin has no
+        interactive verification UI, so it trusts the account's own devices.
+        """
+        olm = getattr(client, "olm", None)
+        device_store = getattr(olm, "device_store", None)
+        if olm is None or device_store is None:
+            return
+        active = getattr(device_store, "active_user_devices", None)
+        if not callable(active):
+            return
+        for device in list(active(self.user_id)):
+            device_id = getattr(device, "device_id", None)
+            if not device_id or device_id == self.device_id:
+                continue
+            if getattr(device, "verified", False):
+                continue
+            verified = olm.verify_device(device)
+            if verified:
+                print(
+                    "trusting own device %s for forwarded room keys" % device_id,
+                    file=sys.stderr,
+                )
 
     # Some homeservers (e.g. Conduit/Conduwuit/Continuwuity) omit empty map
     # fields such as "device_keys" / "one_time_keys" from key endpoint
@@ -383,6 +431,7 @@ class NioMatrixClient:
             "next_batch": getattr(response, "next_batch", ""),
             "rooms": {"join": {}},
         }
+        undecrypted = []
         rooms = getattr(response, "rooms", None)
         join = getattr(rooms, "join", None) or {}
         for room_id, room_info in join.items():
@@ -393,6 +442,7 @@ class NioMatrixClient:
                     if incremental:
                         self._remember_pending_encrypted(room_id, event)
                         self._warn_encrypted_once(room_id, event)
+                        undecrypted.append((room_id, event))
                     converted = self._event_to_raw(event, room_id)
                     if converted:
                         events.append(converted)
@@ -401,7 +451,7 @@ class NioMatrixClient:
                 if converted:
                     events.append(converted)
             raw["rooms"]["join"][room_id] = {"timeline": {"events": events}}
-        return raw
+        return raw, undecrypted
 
     def _remember_pending_encrypted(self, room_id, event):
         event_id = getattr(event, "event_id", None)
@@ -415,24 +465,80 @@ class NioMatrixClient:
         self._pending_encrypted.append((room_id, event))
 
     def _warn_encrypted_once(self, room_id, event):
-        event_id = getattr(event, "event_id", "")
-        if event_id in self._warned_encrypted:
+        session_id = getattr(event, "session_id", None) or getattr(
+            event, "event_id", ""
+        )
+        key = (room_id, session_id)
+        if key in self._warned_encrypted:
             return
-        self._warned_encrypted.add(event_id)
+        self._warned_encrypted.add(key)
         print(
-            "could not decrypt encrypted event %s in %s yet (waiting for the "
-            "room key; make sure your other Matrix client shares keys with "
-            "the plugin's device)" % (event_id, room_id),
+            "could not decrypt encrypted messages for session %s in %s yet; "
+            "requesting the room key from your other devices (make sure one of "
+            "them shares keys with the plugin's device)"
+            % (session_id, room_id),
             file=sys.stderr,
         )
 
-    def _retry_pending_encrypted(self, raw):
-        if not self._pending_encrypted or not self._client.olm:
+    async def _request_missing_keys(self, events):
+        """Ask our other devices to share missing Megolm sessions.
+
+        matrix-nio does not automatically send m.room_key_request for
+        undecryptable timeline events. Without a request it also refuses to
+        accept forwarded keys, so new devices would never receive old
+        sessions from the operator's other clients.
+        """
+        olm = self._client.olm
+        if not olm:
             return
+        store = getattr(olm, "inbound_group_store", None)
+        outgoing = getattr(olm, "outgoing_key_requests", {})
+        now = time.monotonic()
+        for room_id, event in events:
+            session_id = getattr(event, "session_id", None)
+            sender_key = getattr(event, "sender_key", None)
+            if not session_id or not sender_key:
+                continue
+            if store is not None and store.get(room_id, sender_key, session_id):
+                continue
+            if session_id in outgoing:
+                continue
+            last = self._key_request_times.get(session_id)
+            if last is not None and now - last < KEY_REQUEST_RETRY_SECONDS:
+                continue
+            self._key_request_times[session_id] = now
+            try:
+                event.room_id = room_id
+                response = await self._client.request_room_key(event)
+                self._warn_e2ee_response(response, "room key request")
+            except Exception as exc:
+                print(
+                    "warning: could not request room key for session %s in "
+                    "%s: %s" % (session_id, room_id, exc),
+                    file=sys.stderr,
+                )
+
+    def _retry_pending_encrypted(self, raw):
+        olm = getattr(self._client, "olm", None)
+        if not self._pending_encrypted or not olm:
+            return
+        store = getattr(olm, "inbound_group_store", None)
         remaining = []
         for room_id, event in self._pending_encrypted:
+            sender_key = getattr(event, "sender_key", None)
+            session_id = getattr(event, "session_id", None)
+            # Skip sessions we still have no key for without calling
+            # decrypt_megolm_event, which would log a warning on every poll.
+            if (
+                store is not None
+                and sender_key
+                and session_id
+                and store.get(room_id, sender_key, session_id) is None
+            ):
+                remaining.append((room_id, event))
+                continue
             try:
-                decrypted = self._client.olm.decrypt_megolm_event(event, room_id)
+                decrypted = olm.decrypt_megolm_event(event, room_id)
             except Exception:
                 decrypted = None
             converted = (

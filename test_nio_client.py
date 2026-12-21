@@ -32,6 +32,7 @@ def make_http_client():
     client._client = None
     client._pending_encrypted = []
     client._warned_encrypted = set()
+    client._key_request_times = {}
     client._loop = asyncio.new_event_loop()
     return client
 
@@ -287,6 +288,44 @@ class TestNioMatrixClient(unittest.TestCase):
         self.assertEqual(len(recorded), 1)
         self.assertEqual(recorded[0].signed_curve25519_count, 2)
 
+    def test_trusts_own_devices_for_forwarded_keys(self):
+        client = self.track(make_http_client())
+        verified = []
+
+        class FakeDevice:
+            def __init__(self, device_id, verified=False):
+                self.device_id = device_id
+                self.verified = verified
+
+        class FakeDeviceStore:
+            def active_user_devices(self, user_id):
+                self.user_id = user_id
+                return iter(
+                    [FakeDevice("PLUGINDEV"), FakeDevice("ELEMENTDEV")]
+                )
+
+        store = FakeDeviceStore()
+
+        class FakeOlm:
+            device_store = store
+
+            def verify_device(self, device):
+                device.verified = True
+                verified.append(device.device_id)
+                return True
+
+        class FakeNio:
+            should_upload_keys = False
+            should_query_keys = False
+            should_claim_keys = False
+            outgoing_to_device_messages = []
+            olm = FakeOlm()
+
+        client._client = FakeNio()
+        client._run(client._maintain_e2ee())
+        self.assertEqual(store.user_id, "@me:example.org")
+        self.assertEqual(verified, ["ELEMENTDEV"])
+
     def test_undecrypted_events_are_cached_and_retried(self):
         client = self.track(make_http_client())
         encrypted_dict = {
@@ -318,6 +357,9 @@ class TestNioMatrixClient(unittest.TestCase):
         )
 
         class FakeOlm:
+            inbound_group_store = SimpleNamespace(get=lambda *args: object())
+            outgoing_key_requests = {}
+
             def decrypt_megolm_event(self, event, room_id):
                 return decrypted
 
@@ -355,6 +397,72 @@ class TestNioMatrixClient(unittest.TestCase):
         ]
         self.assertIn("https://youtu.be/secret", bodies)
         self.assertEqual(client._pending_encrypted, [])
+
+    def test_missing_room_key_is_requested_once_without_log_spam(self):
+        client = self.track(make_http_client())
+        encrypted_dict = {
+            "type": "m.room.encrypted",
+            "event_id": "$enc2",
+            "sender": "@lnk_bot:remote.example.org",
+            "origin_server_ts": 20,
+            "room_id": "!enc:example.org",
+            "content": {
+                "algorithm": "m.megolm.v1.aes-sha2",
+                "sender_key": "senderkey",
+                "ciphertext": "cipher",
+                "session_id": "MISSINGSESSION",
+                "device_id": "BOTDEV",
+            },
+        }
+        megolm = nio.MegolmEvent.from_dict(encrypted_dict)
+        requested = []
+        decrypt_calls = []
+
+        class FakeOlm:
+            inbound_group_store = SimpleNamespace(get=lambda *args: None)
+            outgoing_key_requests = {}
+
+            def decrypt_megolm_event(self, event, room_id):
+                decrypt_calls.append(event.event_id)
+                return None
+
+        response = SimpleNamespace(
+            next_batch="b2",
+            rooms=SimpleNamespace(
+                join={
+                    "!enc:example.org": SimpleNamespace(
+                        timeline=SimpleNamespace(events=[megolm])
+                    )
+                }
+            ),
+        )
+
+        class FakeNio:
+            should_upload_keys = False
+            should_query_keys = False
+            should_claim_keys = False
+            outgoing_to_device_messages = []
+            olm = FakeOlm()
+
+            async def sync(self, timeout=0, sync_filter=None, since=None):
+                return response
+
+            async def request_room_key(self, event):
+                requested.append((event.room_id, event.session_id))
+                self.olm.outgoing_key_requests[event.session_id] = object()
+                return SimpleNamespace()
+
+        client._client = FakeNio()
+        client.sync(since="b1")
+        client.sync(since="b2")
+        client.sync(since="b3")
+        self.assertEqual(
+            requested, [("!enc:example.org", "MISSINGSESSION")]
+        )
+        # Pending event is kept, without calling nio's decrypt (which logs a
+        # warning pair on every poll) or duplicating the key request.
+        self.assertEqual(len(client._pending_encrypted), 1)
+        self.assertEqual(decrypt_calls, [])
 
     def test_e2ee_store_is_created_and_reused(self):
         with tempfile.TemporaryDirectory() as tmp:

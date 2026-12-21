@@ -113,14 +113,29 @@ from this session" enabled. In Element this is under Settings → Security &
 Privacy → Encryption; if it is enabled, turn it off (or otherwise allow the
 `matrix-video-embed` device to receive keys).
 
-If a key has not arrived yet, the plugin logs:
+When the plugin sees an encrypted event it cannot decrypt yet, it sends an
+`m.room_key_request` to your account's other devices and logs (once per
+missing session):
 
 ```
-could not decrypt encrypted event $... in !room (waiting for the room key; ...)
+could not decrypt encrypted messages for session ... in !room yet; requesting the room key from your other devices ...
 ```
 
-and retries decrypting recent events as keys arrive. Events that never receive
-a key cannot be embedded.
+Your other Matrix client (e.g. Element) answers with a forwarded room key.
+The plugin automatically marks your own account's devices as trusted in its
+crypto store so it can accept those forwarded keys (it cannot perform
+interactive emoji/SAS verification). The plugin then retries recent events
+as keys arrive; events that never receive a key cannot be embedded. Missing
+sessions are retried silently, so they do not flood logs on every poll.
+
+Because the plugin device is unverified, the sharing client must allow
+sharing room keys with unverified sessions. Make sure your other client does
+not have "Never send encrypted messages to unverified sessions from this
+session" enabled. In Element this is under Settings → Security & Privacy →
+Encryption; if it is enabled, turn it off (or otherwise allow the
+`matrix-video-embed` device to receive keys). If an old encrypted event comes
+from another member's bot and no device of yours has its key, it can only be
+decrypted after that bot's client shares the session with the plugin device.
 
 ### Sending into an encrypted embed room
 
