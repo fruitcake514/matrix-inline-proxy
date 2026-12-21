@@ -223,19 +223,43 @@ class VideoInlinePlugin:
                 file=sys.stderr,
             )
             return None
-        if not isinstance(joined, (list, tuple, set)):
-            return None
-        return room_id in joined
+        if isinstance(joined, (list, tuple, set)) and room_id in joined:
+            return True
+        # Some homeservers can lag or omit rooms from /joined_rooms. Fall back
+        # to reading the m.room.member state for the token's own user.
+        membership = getattr(self.client, "room_membership", None)
+        if not callable(membership):
+            return False if isinstance(joined, (list, tuple, set)) else None
+        user_id = self._resolve_user_id()
+        if not user_id:
+            return False
+        try:
+            state = membership(room_id, user_id)
+        except Exception as exc:
+            print(
+                "warning: could not check membership in embed room %s: %s"
+                % (room_id, exc),
+                file=sys.stderr,
+            )
+            return False
+        if isinstance(state, dict):
+            state = state.get("membership")
+        return state == "join"
+
+    def _configured_embed_room_error(self, room_id):
+        user_id = self._resolve_user_id() or "unknown account"
+        print(
+            "embed room %s is not joined by %s; make sure MATRIX_EMBED_ROOM "
+            "matches a room that account is in, or unset it to auto-create "
+            "a private embed room" % (room_id, user_id),
+            file=sys.stderr,
+        )
 
     def ensure_embed_room(self):
         """Find or create the private room that holds the embeds."""
         if self.embed_room:
             if self._room_is_joined(self.embed_room) is False:
-                print(
-                    "embed room %s is not joined by this account; set "
-                    "MATRIX_EMBED_ROOM to a room you are in" % self.embed_room,
-                    file=sys.stderr,
-                )
+                self._configured_embed_room_error(self.embed_room)
                 return None
             return self.embed_room if self._embed_room_allowed(self.embed_room) else None
         if not self._resolve_user_id():

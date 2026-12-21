@@ -190,6 +190,9 @@ class NioMatrixClient:
     def joined_rooms(self):
         return self._http.joined_rooms()
 
+    def room_membership(self, room_id, user_id):
+        return self._http.room_membership(room_id, user_id)
+
     def is_room_encrypted(self, room_id):
         return self._http.is_room_encrypted(room_id)
 

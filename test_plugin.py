@@ -230,6 +230,26 @@ class TestPluginHandling(unittest.TestCase):
         self.assertEqual(client.created_rooms, [])
         self.assertEqual(client.sent, [])
 
+    def test_configured_embed_room_uses_membership_state_fallback(self):
+        client = FakeClient(
+            [{"!room:example.org": [message_event("https://youtu.be/abc")]}]
+        )
+        client.joined_rooms = lambda: ["!room:example.org"]
+        seen = {}
+
+        def membership(room_id, user_id):
+            seen["args"] = (room_id, user_id)
+            return "join"
+
+        client.room_membership = membership
+        plugin = self.make_plugin(client, embed_room="!configured:example.org")
+        plugin.run_once()
+        self.assertEqual(
+            seen["args"], ("!configured:example.org", "@me:example.org")
+        )
+        self.assertEqual(len(client.sent), 1)
+        self.assertEqual(client.sent[0][0], "!configured:example.org")
+
     def test_encrypted_embed_room_is_refused_without_e2ee(self):
         client = FakeClient(
             [{"!room:example.org": [message_event("https://youtu.be/abc")]}]

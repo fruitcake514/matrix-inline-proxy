@@ -64,6 +64,24 @@ class TestMatrixClientRequests(unittest.TestCase):
         )
         self.assertEqual(req.get_header("Authorization"), "Bearer TOKEN")
 
+    def test_room_membership_reads_state_event(self):
+        client = MatrixClient("https://matrix.example.org", "TOKEN")
+        with mock.patch.object(
+            matrix_client.urllib.request,
+            "urlopen",
+            return_value=FakeResponse({"membership": "join"}),
+        ) as urlopen:
+            self.assertEqual(
+                client.room_membership("!room:example.org", "@me:example.org"),
+                "join",
+            )
+        req = urlopen.call_args[0][0]
+        self.assertEqual(
+            req.full_url,
+            "https://matrix.example.org/_matrix/client/v3/rooms/"
+            "%21room%3Aexample.org/state/m.room.member/%40me%3Aexample.org",
+        )
+
     def test_send_message_uses_put_send_endpoint(self):
         client = MatrixClient("https://matrix.example.org", "TOKEN")
         content = {"msgtype": "m.text", "body": "hi"}

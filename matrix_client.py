@@ -101,6 +101,25 @@ class MatrixClient:
         resp = self._request("GET", API_PREFIX + "joined_rooms")
         return sorted(resp.get("joined_rooms", []))
 
+    def room_membership(self, room_id, user_id):
+        """Return the user's membership state in a room, or None if unreadable."""
+        path = (
+            API_PREFIX
+            + "rooms/"
+            + urllib.parse.quote(room_id, safe="")
+            + "/state/m.room.member/"
+            + urllib.parse.quote(user_id, safe="")
+        )
+        try:
+            data = self._request("GET", path)
+        except MatrixClientError as exc:
+            if exc.status in (403, 404):
+                return None
+            raise
+        if not isinstance(data, dict):
+            return None
+        return data.get("membership")
+
     def create_room(self, name, topic=None):
         """Create a private room containing only the authenticated user."""
         body = {
