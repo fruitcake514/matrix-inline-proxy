@@ -16,12 +16,15 @@ from nio import (
     AsyncClient,
     AsyncClientConfig,
     ErrorResponse,
+    KeysClaimResponse,
+    KeysQueryResponse,
+    KeysUploadResponse,
     MegolmEvent,
     RoomPreset,
     RoomVisibility,
 )
 
-from matrix_client import MatrixClient, MatrixClientError
+from matrix_client import API_PREFIX, MatrixClient, MatrixClientError
 
 MAX_PENDING_ENCRYPTED = 500
 DEFAULT_CRYPTO_KEY = "matrix-video-embed"
@@ -253,22 +256,88 @@ class NioMatrixClient:
         client = self._client
         try:
             if client.should_upload_keys:
-                resp = await client.keys_upload()
-                self._warn_e2ee_response(resp, "key upload")
+                await self._upload_keys(client)
             if client.should_query_keys:
-                resp = await client.keys_query()
-                self._warn_e2ee_response(resp, "key query")
+                await self._query_keys(client)
             if client.should_claim_keys:
                 users = client.get_users_for_key_claiming()
                 if users:
-                    resp = await client.keys_claim(users)
-                    self._warn_e2ee_response(resp, "key claim")
+                    await self._claim_keys(client, users)
             if client.outgoing_to_device_messages:
                 responses = await client.send_to_device_messages()
                 for resp in responses:
                     self._warn_e2ee_response(resp, "to-device send")
         except Exception as exc:
             print("warning: E2EE key maintenance failed: %s" % exc, file=sys.stderr)
+
+    # Some homeservers (e.g. Conduit/Conduwuit/Continuwuity) omit empty map
+    # fields such as "device_keys" / "one_time_keys" from key endpoint
+    # responses. matrix-nio's response validation requires those fields and
+    # turns such responses into "unknown error" failures, so the key requests
+    # are made directly and the nio response objects built with empty-map
+    # defaults before being handed to the Olm machine.
+
+    def _key_request(self, endpoint, body):
+        data = self._http._request("POST", API_PREFIX + endpoint, body=body)
+        return data if isinstance(data, dict) else {}
+
+    async def _upload_keys(self, client):
+        keys_dict = client.olm.share_keys()
+        data = self._key_request("keys/upload", keys_dict)
+        counts = data.get("one_time_key_counts")
+        if not isinstance(counts, dict):
+            counts = {}
+        uploaded_otks = len(keys_dict.get("one_time_keys") or {})
+        response = KeysUploadResponse(
+            int(counts.get("curve25519") or 0),
+            int(counts.get("signed_curve25519") or uploaded_otks),
+        )
+        await client.receive_response(response)
+
+    async def _query_keys(self, client):
+        users = sorted(client.users_for_key_query)
+        if not users:
+            return
+        data = self._key_request(
+            "keys/query", {"device_keys": {user: [] for user in users}}
+        )
+        device_keys = data.get("device_keys")
+        if not isinstance(device_keys, dict):
+            device_keys = {}
+        failures = data.get("failures")
+        if not isinstance(failures, dict):
+            failures = {}
+        if failures:
+            print(
+                "warning: E2EE key query had failures: %s" % failures,
+                file=sys.stderr,
+            )
+        response = KeysQueryResponse(device_keys, failures)
+        await client.receive_response(response)
+        # nio only clears users that appear in device_keys; the homeserver may
+        # omit users with no devices, so mark the whole query as handled.
+        for user in users:
+            client.olm.users_for_key_query.discard(user)
+
+    async def _claim_keys(self, client, users):
+        payload = {
+            user: {device: "signed_curve25519" for device in devices}
+            for user, devices in users.items()
+        }
+        data = self._key_request("keys/claim", {"one_time_keys": payload})
+        one_time_keys = data.get("one_time_keys")
+        if not isinstance(one_time_keys, dict):
+            one_time_keys = {}
+        failures = data.get("failures")
+        if not isinstance(failures, dict):
+            failures = {}
+        if failures:
+            print(
+                "warning: E2EE key claim had failures: %s" % failures,
+                file=sys.stderr,
+            )
+        response = KeysClaimResponse(one_time_keys, failures)
+        await client.receive_response(response)
 
     @staticmethod
     def _warn_e2ee_response(response, action):

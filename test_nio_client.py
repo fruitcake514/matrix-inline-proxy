@@ -138,16 +138,32 @@ class TestNioMatrixClient(unittest.TestCase):
     def test_sync_runs_key_maintenance(self):
         client = self.track(make_http_client())
         calls = []
+        requests = []
+
+        class FakeOlm:
+            def __init__(self):
+                self.users_for_key_query = {
+                    "@alice:example.org",
+                    "@bob:example.org",
+                }
+
+            def share_keys(self):
+                return {"one_time_keys": {"signed_curve25519:AAA": {}}}
+
+        olm = FakeOlm()
 
         class FakeNio:
             should_upload_keys = True
             should_query_keys = True
             should_claim_keys = True
-            olm = None
 
             @property
             def outgoing_to_device_messages(self):
                 return ["queued"]
+
+            @property
+            def users_for_key_query(self):
+                return self.olm.users_for_key_query
 
             async def sync(self, timeout=0, sync_filter=None, since=None):
                 return SimpleNamespace(
@@ -155,37 +171,121 @@ class TestNioMatrixClient(unittest.TestCase):
                     rooms=SimpleNamespace(join={}),
                 )
 
-            async def keys_upload(self):
-                calls.append("upload")
-                return SimpleNamespace()
-
-            async def keys_query(self):
-                calls.append("query")
-                return SimpleNamespace()
-
             def get_users_for_key_claiming(self):
                 return {"@alice:example.org": ["DEV"]}
 
-            async def keys_claim(self, users):
-                calls.append(("claim", users))
-                return SimpleNamespace()
+            async def receive_response(self, response):
+                if isinstance(response, nio.KeysUploadResponse):
+                    calls.append(
+                        ("upload", response.signed_curve25519_count)
+                    )
+                elif isinstance(response, nio.KeysQueryResponse):
+                    calls.append(("query", response.device_keys))
+                elif isinstance(response, nio.KeysClaimResponse):
+                    calls.append(("claim", response.one_time_keys))
 
             async def send_to_device_messages(self):
                 calls.append("to_device")
                 return []
 
-        client._client = FakeNio()
-        raw = client.sync()
+        def fake_request(method, path, body=None, timeout=None):
+            requests.append((method, path, body))
+            if path.endswith("keys/upload"):
+                return {
+                    "one_time_key_counts": {
+                        "curve25519": 0,
+                        "signed_curve25519": 49,
+                    }
+                }
+            if path.endswith("keys/query"):
+                # Homeserver omits device_keys when it has no keys to return.
+                return {"failures": {}}
+            if path.endswith("keys/claim"):
+                # Homeserver omits one_time_keys when nothing was claimed.
+                return {}
+            raise AssertionError(path)
+
+        fake = FakeNio()
+        fake.olm = olm
+        client._client = fake
+        with mock.patch.object(
+            matrix_client.MatrixClient, "_request", side_effect=fake_request
+        ):
+            raw = client.sync()
         self.assertEqual(raw["next_batch"], "b2")
         self.assertEqual(
             calls,
             [
-                "upload",
-                "query",
-                ("claim", {"@alice:example.org": ["DEV"]}),
+                ("upload", 49),
+                ("query", {}),
+                ("claim", {}),
                 "to_device",
             ],
         )
+        self.assertEqual(
+            [(m, p) for m, p, _ in requests],
+            [
+                ("POST", "/_matrix/client/v3/keys/upload"),
+                ("POST", "/_matrix/client/v3/keys/query"),
+                ("POST", "/_matrix/client/v3/keys/claim"),
+            ],
+        )
+        self.assertEqual(
+            requests[1][2],
+            {
+                "device_keys": {
+                    "@alice:example.org": [],
+                    "@bob:example.org": [],
+                }
+            },
+        )
+        self.assertEqual(
+            requests[2][2],
+            {"one_time_keys": {"@alice:example.org": {"DEV": "signed_curve25519"}}},
+        )
+        # Queried users are cleared even though the server omitted them.
+        self.assertEqual(olm.users_for_key_query, set())
+
+    def test_keys_upload_missing_counts_uses_uploaded_key_count(self):
+        client = self.track(make_http_client())
+
+        class FakeOlm:
+            def __init__(self):
+                self.users_for_key_query = set()
+
+            def share_keys(self):
+                return {
+                    "one_time_keys": {
+                        "signed_curve25519:AAA": {},
+                        "signed_curve25519:BBB": {},
+                    }
+                }
+
+        recorded = []
+
+        class FakeNio:
+            should_upload_keys = True
+            should_query_keys = False
+            should_claim_keys = False
+            outgoing_to_device_messages = []
+
+            async def sync(self, timeout=0, sync_filter=None, since=None):
+                return SimpleNamespace(
+                    next_batch="b2", rooms=SimpleNamespace(join={})
+                )
+
+            async def receive_response(self, response):
+                recorded.append(response)
+
+        fake = FakeNio()
+        fake.olm = FakeOlm()
+        client._client = fake
+        with mock.patch.object(
+            matrix_client.MatrixClient, "_request", return_value={}
+        ):
+            client.sync()
+        self.assertEqual(len(recorded), 1)
+        self.assertEqual(recorded[0].signed_curve25519_count, 2)
 
     def test_undecrypted_events_are_cached_and_retried(self):
         client = self.track(make_http_client())
